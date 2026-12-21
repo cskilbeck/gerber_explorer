@@ -1,0 +1,35 @@
+[package]
+name = "gerber-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+gerber-lib.workspace = true
+gerber-geom.workspace = true
+gerber-gpu.workspace = true
+gerber-app.workspace = true
+craft-ui.workspace = true
+craft-ui-patterns.workspace = true
+craft-theme.workspace = true
+craft-behavior.workspace = true
+craft-window.workspace = true
+craft-host.workspace = true
+craft-platform.workspace = true
+egui.workspace = true
+egui-wgpu.workspace = true
+eframe.workspace = true
+wgpu.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+fontdb.workspace = true
+sys-locale.workspace = true
+rfd.workspace = true
+log.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+muda.workspace = true

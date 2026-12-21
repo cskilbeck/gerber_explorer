@@ -1,0 +1,19 @@
+[package]
+name = "gerber-3d"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+gerber-lib.workspace = true
+gerber-geom.workspace = true
+bytemuck.workspace = true
+serde_json.workspace = true
+rayon.workspace = true
+i_overlay.workspace = true
+i_triangle.workspace = true
+log.workspace = true

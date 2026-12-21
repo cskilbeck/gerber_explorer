@@ -1,0 +1,16 @@
+[package]
+name = "gerber-geom"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+gerber-lib.workspace = true
+bytemuck.workspace = true
+i_overlay.workspace = true
+i_triangle.workspace = true
+log.workspace = true

@@ -1,0 +1,20 @@
+[package]
+name = "gerber-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+gerber-lib.workspace = true
+gerber-geom.workspace = true
+gerber-3d.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rayon.workspace = true
+directories.workspace = true
+web-time.workspace = true
+log.workspace = true

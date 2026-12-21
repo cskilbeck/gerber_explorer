@@ -1,0 +1,19 @@
+[package]
+name = "gerber-gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+gerber-lib.workspace = true
+gerber-geom.workspace = true
+gerber-3d.workspace = true
+bytemuck.workspace = true
+wgpu.workspace = true
+egui.workspace = true
+egui-wgpu.workspace = true
+log.workspace = true

@@ -1,0 +1,82 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/gerber-lib",
+    "crates/gerber-geom",
+    "crates/gerber-3d",
+    "crates/gerber-gpu",
+    "crates/gerber-app",
+    "crates/gerber-ui",
+    "apps/gerber-viewer",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.95"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[workspace.dependencies]
+# Internal crates
+gerber-lib = { path = "crates/gerber-lib" }
+gerber-geom = { path = "crates/gerber-geom" }
+gerber-3d = { path = "crates/gerber-3d" }
+gerber-gpu = { path = "crates/gerber-gpu" }
+gerber-app = { path = "crates/gerber-app" }
+gerber-ui = { path = "crates/gerber-ui" }
+
+# Craft UI framework (same stack as PhotoCraft / SolidCraft; omit unused canvas & cloud crates)
+craft-ui = { package = "craft-ui-shell", git = "https://github.com/storytold/craft-libs", rev = "f3256fdffe03129819bd9356f5beb941d574d2d8", features = ["app"] }
+craft-ui-patterns = { git = "https://github.com/storytold/craft-libs", rev = "f3256fdffe03129819bd9356f5beb941d574d2d8" }
+craft-theme = { git = "https://github.com/storytold/craft-libs", rev = "f3256fdffe03129819bd9356f5beb941d574d2d8" }
+craft-behavior = { git = "https://github.com/storytold/craft-libs", rev = "f3256fdffe03129819bd9356f5beb941d574d2d8" }
+craft-window = { git = "https://github.com/storytold/craft-libs", rev = "f3256fdffe03129819bd9356f5beb941d574d2d8", features = ["ui"] }
+craft-host = { git = "https://github.com/storytold/craft-libs", rev = "f3256fdffe03129819bd9356f5beb941d574d2d8" }
+craft-platform = { git = "https://github.com/storytold/craft-libs", rev = "f3256fdffe03129819bd9356f5beb941d574d2d8" }
+
+# egui / eframe / wgpu (pinned to match craft-libs)
+egui = { version = "0.37", default-features = false }
+eframe = { version = "0.37", default-features = false, features = ["wgpu", "x11", "wayland", "clipboard"] }
+egui-wgpu = "0.37"
+wgpu = { version = "30", default-features = false, features = ["std", "wgsl"] }
+
+# Geometry, math, serialization, platform
+bytemuck = { version = "1", features = ["derive"] }
+i_overlay = "9.4"
+i_triangle = "0.53"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rayon = "1"
+rfd = "0.17"
+muda = "0.22"
+fontdb = "0.24"
+sys-locale = "0.3"
+directories = "6"
+log = "0.4"
+env_logger = "0.11"
+web-time = "1.1"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = true
+
+[patch.crates-io]
+ecolor = { git = "https://github.com/storytold/egui.git", rev = "600b52a40c0198f45567e3768eb359182aae7675" }
+emath = { git = "https://github.com/storytold/egui.git", rev = "600b52a40c0198f45567e3768eb359182aae7675" }
+epaint = { git = "https://github.com/storytold/egui.git", rev = "600b52a40c0198f45567e3768eb359182aae7675" }
+epaint_default_fonts = { git = "https://github.com/storytold/egui.git", rev = "600b52a40c0198f45567e3768eb359182aae7675" }
+egui = { git = "https://github.com/storytold/egui.git", rev = "600b52a40c0198f45567e3768eb359182aae7675" }
+egui-winit = { git = "https://github.com/storytold/egui.git", rev = "600b52a40c0198f45567e3768eb359182aae7675" }
+egui-wgpu = { git = "https://github.com/storytold/egui.git", rev = "600b52a40c0198f45567e3768eb359182aae7675" }
+egui_glow = { git = "https://github.com/storytold/egui.git", rev = "600b52a40c0198f45567e3768eb359182aae7675" }
+eframe = { git = "https://github.com/storytold/egui.git", rev = "600b52a40c0198f45567e3768eb359182aae7675" }
+winit = { git = "https://github.com/storytold/winit.git", rev = "60d49bec0ab21a0f085dd0f89587771d42fdeda4" }
