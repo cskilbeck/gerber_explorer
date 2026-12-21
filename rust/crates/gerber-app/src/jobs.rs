@@ -1,10 +1,11 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 
 use gerber_3d::{
     Gerber3dDrawer, PcbMeshData, PcbModelData, PcbModelInput, TesselationQuality,
-    build_pcb_mesh_with_options, build_pcb_model, export_glb, export_model_glb,
+    build_pcb_mesh_with_options, build_pcb_model, export_glb, export_glb_bytes, export_model_glb,
+    export_model_glb_bytes,
 };
 use gerber_geom::LayerGeometry;
 use gerber_lib::{GerberFile, GerberPolarity, LayerType, Rect};
@@ -38,6 +39,64 @@ pub enum JobResult {
         path: PathBuf,
         result: Result<usize, String>,
     },
+    DownloadReady {
+        filename: String,
+        mime: &'static str,
+        bytes: Vec<u8>,
+        summary: String,
+    },
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_task(f: impl FnOnce() + Send + 'static) {
+    rayon::spawn(f);
+}
+
+#[cfg(target_arch = "wasm32")]
+fn spawn_task(f: impl FnOnce() + Send + 'static) {
+    f();
+}
+
+fn build_layer_from_file(layer_id: u64, file: GerberFile, setting: &LayerSetting) -> GerberLayer {
+    let layer_type = file.layer_type;
+    let defaults = defaults_for_layer_type(layer_type);
+    let is_outline_candidate =
+        layer_type.is_band(LayerType::BOARD) || layer_type.is_band(LayerType::OUTLINE);
+
+    let geom = Arc::new(LayerGeometry::build(&file, is_outline_candidate));
+
+    let (index, invert, fill_color) = if setting.index == -1 {
+        let inv = if file.image.info.polarity == GerberPolarity::Unspecified {
+            defaults.is_inverted
+        } else {
+            file.image.info.polarity == GerberPolarity::Negative
+        };
+        (layer_type.0, inv, defaults.color)
+    } else {
+        (
+            setting.index,
+            setting.inverted,
+            color_from_string(&setting.color),
+        )
+    };
+
+    let name = GerberLayer::display_name(&file.filename);
+    GerberLayer {
+        id: layer_id,
+        file: Arc::new(file),
+        geom,
+        index,
+        visible: setting.visible,
+        invert,
+        is_outline_layer: false,
+        name,
+        layer_order: defaults.layer_order,
+        fill_color,
+        gpu_dirty: true,
+        flags_dirty: false,
+        geom_rev: 1,
+        flags_rev: 1,
+    }
 }
 
 pub type WakeFn = Arc<dyn Fn() + Send + Sync>;
@@ -48,7 +107,9 @@ pub struct JobRunner {
     active_jobs: Arc<AtomicUsize>,
     active_loads: Arc<AtomicUsize>,
     cancelled: Arc<AtomicBool>,
-    wake: Option<WakeFn>,
+    wake: Arc<Mutex<Option<WakeFn>>>,
+    #[cfg(target_arch = "wasm32")]
+    worker: Option<crate::web_worker::WebWorkerBridge>,
 }
 
 impl Default for JobRunner {
@@ -60,18 +121,82 @@ impl Default for JobRunner {
 impl JobRunner {
     pub fn new() -> Self {
         let (tx, rx) = mpsc::channel();
+        let active_jobs = Arc::new(AtomicUsize::new(0));
+        let wake = Arc::new(Mutex::new(None));
+        #[cfg(target_arch = "wasm32")]
+        let worker = crate::web_worker::WebWorkerBridge::try_start(
+            tx.clone(),
+            Arc::clone(&active_jobs),
+            Arc::clone(&wake),
+        );
         Self {
             tx,
             rx,
-            active_jobs: Arc::new(AtomicUsize::new(0)),
+            active_jobs,
             active_loads: Arc::new(AtomicUsize::new(0)),
             cancelled: Arc::new(AtomicBool::new(false)),
-            wake: None,
+            wake,
+            #[cfg(target_arch = "wasm32")]
+            worker,
         }
     }
 
     pub fn set_wake(&mut self, wake: WakeFn) {
-        self.wake = Some(wake);
+        if let Ok(mut guard) = self.wake.lock() {
+            *guard = Some(wake);
+        }
+    }
+
+    fn current_wake(&self) -> Option<WakeFn> {
+        self.wake.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn notify_layer_removed(&self, layer_id: u64) {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(w) = &self.worker {
+            w.remove_layer(layer_id);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = layer_id;
+    }
+
+    pub fn notify_layers_cleared(&self) {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(w) = &self.worker {
+            w.clear_layers();
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn try_worker_build_mesh(
+        &self,
+        outline_id: Option<u64>,
+        drill_ids: Vec<u64>,
+        fallback_extent: Rect,
+        thickness_mm: f32,
+        quality: TesselationQuality,
+    ) -> bool {
+        let Some(w) = &self.worker else {
+            return false;
+        };
+        w.build_mesh(
+            outline_id,
+            drill_ids,
+            fallback_extent,
+            thickness_mm,
+            quality.max_deviation_mm(),
+            quality.max_angle_deg(),
+        );
+        true
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn try_worker_build_model(&self, spec: crate::web_worker::WorkerModelSpec) -> bool {
+        let Some(w) = &self.worker else {
+            return false;
+        };
+        w.build_model(spec);
+        true
     }
 
     pub fn active_jobs(&self) -> usize {
@@ -99,12 +224,12 @@ impl JobRunner {
         let active_jobs = self.active_jobs.clone();
         let active_loads = self.active_loads.clone();
         let cancelled = self.cancelled.clone();
-        let wake = self.wake.clone();
+        let wake = self.current_wake();
 
         active_jobs.fetch_add(1, Ordering::AcqRel);
         active_loads.fetch_add(1, Ordering::AcqRel);
 
-        rayon::spawn(move || {
+        spawn_task(move || {
             struct Guard(Arc<AtomicUsize>, Arc<AtomicUsize>, Option<WakeFn>);
             impl Drop for Guard {
                 fn drop(&mut self) {
@@ -132,50 +257,60 @@ impl JobRunner {
                 return;
             }
 
-            let layer_type = file.layer_type;
-            let defaults = defaults_for_layer_type(layer_type);
-            let is_outline_candidate = layer_type.is_band(LayerType::BOARD)
-                || layer_type.is_band(LayerType::OUTLINE);
+            let layer = build_layer_from_file(layer_id, file, &setting);
+            let _ = tx.send(JobResult::LayerLoaded(Box::new(layer)));
+        });
+    }
 
-            let geom = Arc::new(LayerGeometry::build(&file, is_outline_candidate));
+    pub fn spawn_load_gerber_bytes(
+        &self,
+        layer_id: u64,
+        filename: String,
+        bytes: Vec<u8>,
+        setting: LayerSetting,
+    ) {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(w) = &self.worker {
+            w.sync_layer(layer_id, &filename, &bytes);
+        }
+
+        let tx = self.tx.clone();
+        let active_jobs = self.active_jobs.clone();
+        let active_loads = self.active_loads.clone();
+        let cancelled = self.cancelled.clone();
+        let wake = self.current_wake();
+
+        active_jobs.fetch_add(1, Ordering::AcqRel);
+        active_loads.fetch_add(1, Ordering::AcqRel);
+
+        spawn_task(move || {
+            struct Guard(Arc<AtomicUsize>, Arc<AtomicUsize>, Option<WakeFn>);
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::Release);
+                    self.1.fetch_sub(1, Ordering::Release);
+                    if let Some(w) = &self.2 {
+                        w();
+                    }
+                }
+            }
+            let _guard = Guard(active_jobs, active_loads, wake);
 
             if cancelled.load(Ordering::Acquire) {
                 return;
             }
 
-            let (index, invert, fill_color) = if setting.index == -1 {
-                let inv = if file.image.info.polarity == GerberPolarity::Unspecified {
-                    defaults.is_inverted
-                } else {
-                    file.image.info.polarity == GerberPolarity::Negative
-                };
-                (layer_type.0, inv, defaults.color)
-            } else {
-                (
-                    setting.index,
-                    setting.inverted,
-                    color_from_string(&setting.color),
-                )
-            };
+            let mut file = GerberFile::new();
+            if let Err(err) = file.parse_memory_named(&filename, &bytes) {
+                log::error!("Error loading {}: {}", filename, err);
+                return;
+            }
 
-            let name = GerberLayer::display_name(&file.filename);
-            let layer = GerberLayer {
-                id: layer_id,
-                file: Arc::new(file),
-                geom,
-                index,
-                visible: setting.visible,
-                invert,
-                is_outline_layer: false,
-                name,
-                layer_order: defaults.layer_order,
-                fill_color,
-                gpu_dirty: true,
-                flags_dirty: false,
-                geom_rev: 1,
-                flags_rev: 1,
-            };
+            if cancelled.load(Ordering::Acquire) {
+                return;
+            }
 
+            let layer = build_layer_from_file(layer_id, file, &setting);
             let _ = tx.send(JobResult::LayerLoaded(Box::new(layer)));
         });
     }
@@ -184,11 +319,11 @@ impl JobRunner {
         let tx = self.tx.clone();
         let active_jobs = self.active_jobs.clone();
         let cancelled = self.cancelled.clone();
-        let wake = self.wake.clone();
+        let wake = self.current_wake();
 
         active_jobs.fetch_add(1, Ordering::AcqRel);
 
-        rayon::spawn(move || {
+        spawn_task(move || {
             struct Guard(Arc<AtomicUsize>, Option<WakeFn>);
             impl Drop for Guard {
                 fn drop(&mut self) {
@@ -221,10 +356,10 @@ impl JobRunner {
     ) {
         let tx = self.tx.clone();
         let active_jobs = self.active_jobs.clone();
-        let wake = self.wake.clone();
+        let wake = self.current_wake();
         active_jobs.fetch_add(1, Ordering::AcqRel);
 
-        rayon::spawn(move || {
+        spawn_task(move || {
             struct Guard(Arc<AtomicUsize>, Option<WakeFn>);
             impl Drop for Guard {
                 fn drop(&mut self) {
@@ -267,10 +402,10 @@ impl JobRunner {
         let tx = self.tx.clone();
         let active_jobs = self.active_jobs.clone();
         let cancelled = self.cancelled.clone();
-        let wake = self.wake.clone();
+        let wake = self.current_wake();
         active_jobs.fetch_add(1, Ordering::AcqRel);
 
-        rayon::spawn(move || {
+        spawn_task(move || {
             struct Guard(Arc<AtomicUsize>, Option<WakeFn>);
             impl Drop for Guard {
                 fn drop(&mut self) {
@@ -310,10 +445,10 @@ impl JobRunner {
     ) {
         let tx = self.tx.clone();
         let active_jobs = self.active_jobs.clone();
-        let wake = self.wake.clone();
+        let wake = self.current_wake();
         active_jobs.fetch_add(1, Ordering::AcqRel);
 
-        rayon::spawn(move || {
+        spawn_task(move || {
             struct Guard(Arc<AtomicUsize>, Option<WakeFn>);
             impl Drop for Guard {
                 fn drop(&mut self) {
@@ -337,10 +472,10 @@ impl JobRunner {
         let tx = self.tx.clone();
         let active_jobs = self.active_jobs.clone();
         let cancelled = self.cancelled.clone();
-        let wake = self.wake.clone();
+        let wake = self.current_wake();
         active_jobs.fetch_add(1, Ordering::AcqRel);
 
-        rayon::spawn(move || {
+        spawn_task(move || {
             struct Guard(Arc<AtomicUsize>, Option<WakeFn>);
             impl Drop for Guard {
                 fn drop(&mut self) {
@@ -371,10 +506,10 @@ impl JobRunner {
         let tx = self.tx.clone();
         let active_jobs = self.active_jobs.clone();
         let cancelled = self.cancelled.clone();
-        let wake = self.wake.clone();
+        let wake = self.current_wake();
         active_jobs.fetch_add(1, Ordering::AcqRel);
 
-        rayon::spawn(move || {
+        spawn_task(move || {
             struct Guard(Arc<AtomicUsize>, Option<WakeFn>);
             impl Drop for Guard {
                 fn drop(&mut self) {
@@ -412,10 +547,10 @@ impl JobRunner {
     ) {
         let tx = self.tx.clone();
         let active_jobs = self.active_jobs.clone();
-        let wake = self.wake.clone();
+        let wake = self.current_wake();
         active_jobs.fetch_add(1, Ordering::AcqRel);
 
-        rayon::spawn(move || {
+        spawn_task(move || {
             struct Guard(Arc<AtomicUsize>, Option<WakeFn>);
             impl Drop for Guard {
                 fn drop(&mut self) {
@@ -441,6 +576,130 @@ impl JobRunner {
                 path: out_path,
                 result: res,
             });
+        });
+    }
+
+    pub fn spawn_export_stl_download(
+        &self,
+        filename: String,
+        file: Arc<GerberFile>,
+        quality: TesselationQuality,
+    ) {
+        let tx = self.tx.clone();
+        let active_jobs = self.active_jobs.clone();
+        let wake = self.current_wake();
+        active_jobs.fetch_add(1, Ordering::AcqRel);
+
+        spawn_task(move || {
+            struct Guard(Arc<AtomicUsize>, Option<WakeFn>);
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::Release);
+                    if let Some(w) = &self.1 {
+                        w();
+                    }
+                }
+            }
+            let _guard = Guard(active_jobs, wake);
+            let mut drawer = Gerber3dDrawer::new(quality);
+            drawer.set_gerber(&file);
+            drawer.extrude(0.0, 0.035);
+            if let Ok(bytes) = drawer.export_stl_bytes() {
+                let tris = drawer.mesh_indices.len() / 3;
+                let summary = format!("Exported {tris} triangles to {filename}");
+                let _ = tx.send(JobResult::DownloadReady {
+                    filename,
+                    mime: "model/stl",
+                    bytes,
+                    summary,
+                });
+            }
+        });
+    }
+
+    pub fn spawn_export_glb_download(
+        &self,
+        filename: String,
+        mesh: Arc<PcbMeshData>,
+        soldermask_rgb: [f32; 3],
+        finish_rgb: [f32; 3],
+        substrate_rgb: [f32; 3],
+    ) {
+        let tx = self.tx.clone();
+        let active_jobs = self.active_jobs.clone();
+        let wake = self.current_wake();
+        active_jobs.fetch_add(1, Ordering::AcqRel);
+
+        spawn_task(move || {
+            struct Guard(Arc<AtomicUsize>, Option<WakeFn>);
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::Release);
+                    if let Some(w) = &self.1 {
+                        w();
+                    }
+                }
+            }
+            let _guard = Guard(active_jobs, wake);
+            if let Ok((bytes, tris)) =
+                export_glb_bytes(&mesh, soldermask_rgb, finish_rgb, substrate_rgb)
+            {
+                let summary = format!("Exported 3D board ({tris} triangles) to {filename}");
+                let _ = tx.send(JobResult::DownloadReady {
+                    filename,
+                    mime: "model/gltf-binary",
+                    bytes,
+                    summary,
+                });
+            }
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_export_model_glb_download(
+        &self,
+        filename: String,
+        model: Arc<PcbModelData>,
+        top_mask_rgba: [f32; 4],
+        bot_mask_rgba: [f32; 4],
+        finish_rgb: [f32; 3],
+        silk_rgb: [f32; 3],
+        substrate_rgb: [f32; 3],
+        show_paste: bool,
+    ) {
+        let tx = self.tx.clone();
+        let active_jobs = self.active_jobs.clone();
+        let wake = self.current_wake();
+        active_jobs.fetch_add(1, Ordering::AcqRel);
+
+        spawn_task(move || {
+            struct Guard(Arc<AtomicUsize>, Option<WakeFn>);
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::Release);
+                    if let Some(w) = &self.1 {
+                        w();
+                    }
+                }
+            }
+            let _guard = Guard(active_jobs, wake);
+            if let Ok((bytes, tris)) = export_model_glb_bytes(
+                &model,
+                top_mask_rgba,
+                bot_mask_rgba,
+                finish_rgb,
+                silk_rgb,
+                substrate_rgb,
+                show_paste,
+            ) {
+                let summary = format!("Exported 3D board ({tris} triangles) to {filename}");
+                let _ = tx.send(JobResult::DownloadReady {
+                    filename,
+                    mime: "model/gltf-binary",
+                    bytes,
+                    summary,
+                });
+            }
         });
     }
 }

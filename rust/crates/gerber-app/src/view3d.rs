@@ -2,7 +2,7 @@
 //! orthographic projection, ray-casting, material/resolution presets, and cached board mesh.
 
 use std::sync::Arc;
-use std::time::Instant;
+use web_time::Instant;
 
 use gerber_3d::{PcbMeshData, PcbModelData, TesselationQuality};
 use gerber_lib::Rect;
@@ -479,21 +479,117 @@ impl Camera3d {
     }
 
     pub fn orbit(&mut self, dx_px: f32, dy_px: f32) {
+        let pivot = self.target;
+        self.orbit_around(dx_px, dy_px, pivot);
+    }
+
+    /// Orbits the camera around an arbitrary world-space `pivot` point while keeping `pivot`
+    /// pinned to the exact same screen pixel in both Perspective and Orthographic projections
+    /// and in both Turntable and Freeform orbit modes.
+    pub fn orbit_around(&mut self, dx_px: f32, dy_px: f32, pivot: [f32; 3]) {
         const SENS: f32 = 0.0075;
-        match self.orbit_mode {
+        let q_delta = match self.orbit_mode {
             OrbitMode::Turntable => {
+                let (fwd_old, right_old, up_old) = self.turntable_basis();
+                let q_old = quat_from_basis(right_old, up_old, [-fwd_old[0], -fwd_old[1], -fwd_old[2]]);
                 self.yaw -= dx_px * SENS;
                 self.pitch = (self.pitch + dy_px * SENS).clamp(-1.555, 1.555);
-                self.sync_orientation_from_turntable();
+                let (fwd_new, right_new, up_new) = self.turntable_basis();
+                let q_new = quat_from_basis(right_new, up_new, [-fwd_new[0], -fwd_new[1], -fwd_new[2]]);
+                self.orientation = q_new;
+                quat_normalize(quat_mul(q_new, quat_conjugate(q_old)))
             }
             OrbitMode::Freeform => {
                 let (_, right, up) = self.basis();
                 let q_yaw = quat_from_axis_angle(up, -dx_px * SENS);
                 let q_pitch = quat_from_axis_angle(right, -dy_px * SENS);
-                let delta = quat_mul(q_yaw, q_pitch);
+                let delta = quat_normalize(quat_mul(q_yaw, q_pitch));
                 self.orientation = quat_normalize(quat_mul(delta, self.orientation));
+                delta
+            }
+        };
+
+        // Rigidly rotate `target` (and therefore `eye = target - fwd * distance`) around `pivot`.
+        let rel = [
+            self.target[0] - pivot[0],
+            self.target[1] - pivot[1],
+            self.target[2] - pivot[2],
+        ];
+        let rot_rel = quat_rotate(q_delta, rel);
+        self.target = [
+            pivot[0] + rot_rel[0],
+            pivot[1] + rot_rel[1],
+            pivot[2] + rot_rel[2],
+        ];
+
+        // In Perspective projection, moving `target` along the view ray to match `pivot`'s depth
+        // leaves the camera eye and projection identical while keeping `distance` (pan speed and
+        // near/far planes) calibrated to the PCB after off-center pans.
+        // (In Orthographic projection, `distance` controls zoom scale, so keep it unchanged.)
+        if self.projection == ProjectionMode::Perspective {
+            let eye_new = self.camera_pos();
+            let (fwd_new, _, _) = self.basis();
+            let depth_p = dot3(
+                [
+                    pivot[0] - eye_new[0],
+                    pivot[1] - eye_new[1],
+                    pivot[2] - eye_new[2],
+                ],
+                fwd_new,
+            );
+            if (2.5..=8000.0).contains(&depth_p) {
+                self.distance = depth_p;
+                self.target = [
+                    eye_new[0] + fwd_new[0] * depth_p,
+                    eye_new[1] + fwd_new[1] * depth_p,
+                    eye_new[2] + fwd_new[2] * depth_p,
+                ];
             }
         }
+    }
+
+    /// Computes the 3D orbit pivot on the PCB bounding box `[-half_x..half_x] × [-half_y..half_y] × [-half_z..half_z]`
+    /// under viewport pixel `(vp_x, vp_y)` (top-left origin):
+    /// - If the cursor ray hits the PCB box, returns that exact surface hit point.
+    /// - If the cursor is off in space, returns the nearest point on the PCB box to the cursor ray.
+    pub fn pick_orbit_pivot(
+        &self,
+        vp_x: f32,
+        vp_y: f32,
+        vp_w: f32,
+        vp_h: f32,
+        board_half_extents: [f32; 3],
+    ) -> [f32; 3] {
+        let half = [
+            board_half_extents[0].max(1e-3),
+            board_half_extents[1].max(1e-3),
+            board_half_extents[2].max(1e-3),
+        ];
+        let (orig, dir) = self.screen_ray(vp_x, vp_y, vp_w, vp_h);
+        let allow_negative_t = self.projection == ProjectionMode::Orthographic;
+
+        // 1. Direct ray hit against the 3D PCB bounding box (top, bottom, or side edges).
+        if let Some(hit) = ray_hit_aabb(orig, dir, half, allow_negative_t) {
+            return hit;
+        }
+
+        // 2. Cursor is off in space: when looking at a non-grazing angle and the ray hits the
+        //    z = 0 board plane in front of the camera, clamp that hit to the board rectangle so
+        //    the pivot tracks the visually nearest edge/corner without perspective corner bias.
+        if dir[2].abs() > 0.08 {
+            let t = -orig[2] / dir[2];
+            if allow_negative_t || t > 0.0 {
+                return [
+                    (orig[0] + dir[0] * t).clamp(-half[0], half[0]),
+                    (orig[1] + dir[1] * t).clamp(-half[1], half[1]),
+                    0.0,
+                ];
+            }
+        }
+
+        // 3. Edge-on or cursor pointing above the horizon: exact closest point on the PCB box
+        //    to the 3D ray.
+        nearest_point_on_aabb_to_ray(orig, dir, half, allow_negative_t)
     }
 
     pub fn pan(&mut self, dx_px: f32, dy_px: f32, vp_h: f32) {
@@ -744,6 +840,8 @@ pub struct Pcb3dState {
     pub lod_camera_sig: [f32; 8],
     pub lod_last_moved: Option<Instant>,
     pub fitted_once: bool,
+    /// Locked 3D world-space orbit pivot for the currently active left-drag orbit gesture.
+    pub orbit_pivot: Option<[f32; 3]>,
     /// Highlighted picked entity UV box `[min_u, min_v, max_u, max_v]` (active when `max_u > min_u`).
     pub picked_uv: [f32; 4],
 }
@@ -770,6 +868,7 @@ impl Default for Pcb3dState {
             lod_camera_sig: [f32::NAN; 8],
             lod_last_moved: None,
             fitted_once: false,
+            orbit_pivot: None,
             picked_uv: [0.0; 4],
         }
     }
@@ -806,6 +905,10 @@ fn quat_normalize(q: [f32; 4]) -> [f32; 4] {
         .sqrt()
         .max(1e-7);
     [q[0] / l, q[1] / l, q[2] / l, q[3] / l]
+}
+
+fn quat_conjugate(q: [f32; 4]) -> [f32; 4] {
+    [-q[0], -q[1], -q[2], q[3]]
 }
 
 fn quat_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
@@ -873,6 +976,156 @@ fn mat4_mul(a: [[f32; 4]; 4], b: [[f32; 4]; 4]) -> [[f32; 4]; 4] {
         }
     }
     out
+}
+
+fn ray_hit_aabb(
+    orig: [f32; 3],
+    dir: [f32; 3],
+    half: [f32; 3],
+    allow_negative_t: bool,
+) -> Option<[f32; 3]> {
+    let mut t_min = if allow_negative_t {
+        f32::NEG_INFINITY
+    } else {
+        0.0
+    };
+    let mut t_max = f32::INFINITY;
+    for i in 0..3 {
+        let min_b = -half[i];
+        let max_b = half[i];
+        if dir[i].abs() < 1e-7 {
+            if orig[i] < min_b || orig[i] > max_b {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / dir[i];
+            let mut t0 = (min_b - orig[i]) * inv;
+            let mut t1 = (max_b - orig[i]) * inv;
+            if t0 > t1 {
+                std::mem::swap(&mut t0, &mut t1);
+            }
+            t_min = t_min.max(t0);
+            t_max = t_max.min(t1);
+            if t_min > t_max {
+                return None;
+            }
+        }
+    }
+    let t = if allow_negative_t || t_min >= 0.0 {
+        t_min
+    } else if t_max >= 0.0 {
+        t_max
+    } else {
+        return None;
+    };
+    Some([
+        orig[0] + dir[0] * t,
+        orig[1] + dir[1] * t,
+        orig[2] + dir[2] * t,
+    ])
+}
+
+/// Finds the exact point on axis-aligned box `[-half..half]` closest to the ray `orig + t * dir`
+/// (`t >= 0` when `!allow_negative_t`, unbounded when `allow_negative_t`).
+fn nearest_point_on_aabb_to_ray(
+    orig: [f32; 3],
+    dir: [f32; 3],
+    half: [f32; 3],
+    allow_negative_t: bool,
+) -> [f32; 3] {
+    let mut breaks = Vec::with_capacity(8);
+    if !allow_negative_t {
+        breaks.push(0.0f32);
+    }
+    for i in 0..3 {
+        if dir[i].abs() > 1e-7 {
+            let inv = 1.0 / dir[i];
+            for bound in [-half[i], half[i]] {
+                let t = (bound - orig[i]) * inv;
+                if t.is_finite() && (allow_negative_t || t >= 0.0) {
+                    breaks.push(t);
+                }
+            }
+        }
+    }
+    breaks.sort_by(|a, b| a.total_cmp(b));
+    breaks.dedup_by(|a, b| (*a - *b).abs() < 1e-5);
+
+    let min_t = if allow_negative_t {
+        f32::NEG_INFINITY
+    } else {
+        0.0
+    };
+    let mut intervals: Vec<(f32, f32)> = Vec::with_capacity(breaks.len() + 2);
+    if breaks.is_empty() {
+        intervals.push((min_t, f32::INFINITY));
+    } else {
+        if allow_negative_t {
+            intervals.push((f32::NEG_INFINITY, breaks[0]));
+        }
+        for w in breaks.windows(2) {
+            intervals.push((w[0], w[1]));
+        }
+        if let Some(&last) = breaks.last() {
+            intervals.push((last, f32::INFINITY));
+        }
+    }
+
+    let mut best_d2 = f32::INFINITY;
+    let mut best_pt = [0.0f32; 3];
+
+    for (lo, hi) in intervals {
+        let mid = match (lo.is_finite(), hi.is_finite()) {
+            (true, true) => 0.5 * (lo + hi),
+            (false, true) => hi - 1.0,
+            (true, false) => lo + 1.0,
+            (false, false) => 0.0,
+        };
+        // On `(lo, hi)`, each coordinate outside `[-half[i], half[i]]` contributes `(o_i - c_i + t * d_i)^2`.
+        let mut a = 0.0f32;
+        let mut b = 0.0f32;
+        for i in 0..3 {
+            let p_mid = orig[i] + mid * dir[i];
+            if p_mid < -half[i] {
+                let c = -half[i];
+                a += dir[i] * dir[i];
+                b += dir[i] * (orig[i] - c);
+            } else if p_mid > half[i] {
+                let c = half[i];
+                a += dir[i] * dir[i];
+                b += dir[i] * (orig[i] - c);
+            }
+        }
+        let t_cand = if a > 1e-12 {
+            (-b / a).clamp(lo, hi)
+        } else if lo.is_finite() {
+            lo
+        } else if hi.is_finite() {
+            hi
+        } else {
+            0.0
+        };
+        let ray_pt = [
+            orig[0] + dir[0] * t_cand,
+            orig[1] + dir[1] * t_cand,
+            orig[2] + dir[2] * t_cand,
+        ];
+        let clamped = [
+            ray_pt[0].clamp(-half[0], half[0]),
+            ray_pt[1].clamp(-half[1], half[1]),
+            ray_pt[2].clamp(-half[2], half[2]),
+        ];
+        let dx = ray_pt[0] - clamped[0];
+        let dy = ray_pt[1] - clamped[1];
+        let dz = ray_pt[2] - clamped[2];
+        let d2 = dx * dx + dy * dy + dz * dz;
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best_pt = clamped;
+        }
+    }
+
+    best_pt
 }
 
 fn plane_hit_through_target(
@@ -993,6 +1246,82 @@ mod tests {
             assert!(
                 zn > zf && zn <= 1.0 && zf >= 0.0,
                 "{proj:?}: expected 0 <= zf < zn <= 1, got zn={zn}, zf={zf}"
+            );
+        }
+    }
+
+    #[test]
+    fn camera3d_orbit_around_keeps_pivot_fixed_after_panning() {
+        let board_half = [30.0f32, 20.0, 0.8];
+        let (vp_w, vp_h) = (800.0f32, 600.0f32);
+        let aspect = vp_w / vp_h;
+        for proj in ProjectionMode::ALL {
+            for orbit in OrbitMode::ALL {
+                let mut cam = Camera3d::default();
+                cam.set_projection(proj);
+                cam.set_orbit_mode(orbit);
+                cam.apply_preset(Camera3dPreset::Isometric, 60.0, 40.0);
+
+                // Pan far off-center first (the exact scenario that used to throw rotation off)
+                cam.pan(180.0, -140.0, vp_h);
+
+                // Pick a point on the PCB (e.g. near a corner) and project it to screen pixels
+                let target_pt = [20.0f32, -12.0, 0.8];
+                let ndc_pt = project_ndc(cam.view_proj_matrix(aspect), target_pt);
+                let vp_x = (ndc_pt[0] + 1.0) * 0.5 * vp_w;
+                let vp_y = (1.0 - ndc_pt[1]) * 0.5 * vp_h;
+
+                let pivot = cam.pick_orbit_pivot(vp_x, vp_y, vp_w, vp_h, board_half);
+                assert!(
+                    (pivot[0] - target_pt[0]).abs() < 0.2
+                        && (pivot[1] - target_pt[1]).abs() < 0.2
+                        && (pivot[2] - target_pt[2]).abs() < 0.2,
+                    "{proj:?}/{orbit:?}: picked pivot {pivot:?} != {target_pt:?}"
+                );
+
+                let ndc_before = project_ndc(cam.view_proj_matrix(aspect), pivot);
+                cam.orbit_around(65.0, -35.0, pivot);
+                cam.orbit_around(-25.0, 20.0, pivot);
+                let ndc_after = project_ndc(cam.view_proj_matrix(aspect), pivot);
+
+                assert!(
+                    (ndc_before[0] - ndc_after[0]).abs() < 1e-3
+                        && (ndc_before[1] - ndc_after[1]).abs() < 1e-3,
+                    "{proj:?}/{orbit:?}: pivot drifted on screen from {ndc_before:?} to {ndc_after:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn camera3d_pick_orbit_pivot_in_empty_space_clamps_to_nearest_point_on_pcb() {
+        let board_half = [30.0f32, 20.0, 0.8];
+        let (vp_w, vp_h) = (800.0f32, 600.0f32);
+        for proj in ProjectionMode::ALL {
+            let mut cam = Camera3d::default();
+            cam.set_projection(proj);
+            cam.apply_preset(Camera3dPreset::Isometric, 60.0, 40.0);
+            cam.pan(220.0, -160.0, vp_h);
+
+            // Click far off in empty space in all four viewport corners
+            for (vp_x, vp_y) in [(10.0, 10.0), (790.0, 10.0), (10.0, 590.0), (790.0, 590.0)] {
+                let pivot = cam.pick_orbit_pivot(vp_x, vp_y, vp_w, vp_h, board_half);
+                assert!(
+                    pivot[0].abs() <= board_half[0] + 1e-3
+                        && pivot[1].abs() <= board_half[1] + 1e-3
+                        && pivot[2].abs() <= board_half[2] + 1e-3,
+                    "{proj:?} at ({vp_x},{vp_y}): pivot {pivot:?} outside PCB box"
+                );
+            }
+
+            // Also test edge-on view clicking above the horizon (where ray misses z=0 plane)
+            cam.apply_preset(Camera3dPreset::FrontEdge, 60.0, 40.0);
+            let pivot = cam.pick_orbit_pivot(400.0, 10.0, vp_w, vp_h, board_half);
+            assert!(
+                pivot[0].abs() <= board_half[0] + 1e-3
+                    && pivot[1].abs() <= board_half[1] + 1e-3
+                    && pivot[2].abs() <= board_half[2] + 1e-3,
+                "{proj:?} edge-on above horizon: pivot {pivot:?} outside PCB box"
             );
         }
     }

@@ -1,5 +1,3 @@
-use std::path::PathBuf;
-
 use craft_theme::Variant;
 use craft_ui::bars::{Bar, BarKind};
 use craft_ui::buttons::{Button, ToggleButton};
@@ -28,46 +26,10 @@ use crate::icons::{
     ICON_CLEAR, ICON_CUBE, ICON_EXPORT, ICON_FIT, ICON_FLIP_X, ICON_FLIP_Y, ICON_OPEN,
     ICON_SETTINGS, ICON_WIREFRAME, svg_icon,
 };
-
-pub fn open_files_dialog() -> Option<Vec<PathBuf>> {
-    rfd::FileDialog::new()
-        .add_filter(
-            "Gerber / Excellon",
-            &[
-                "gbr", "ger", "gtl", "gbl", "gts", "gbs", "gto", "gbo", "gtp", "gbp", "gko",
-                "gm1", "gm2", "g1", "g2", "g3", "g4", "drl", "xln", "exc", "txt", "pho",
-            ],
-        )
-        .add_filter("All Files", &["*"])
-        .pick_files()
-}
-
-pub fn save_settings_dialog() -> Option<PathBuf> {
-    rfd::FileDialog::new()
-        .add_filter("JSON Settings", &["json"])
-        .set_file_name("settings.json")
-        .save_file()
-}
-
-pub fn load_settings_dialog() -> Option<PathBuf> {
-    rfd::FileDialog::new()
-        .add_filter("JSON Settings", &["json"])
-        .pick_file()
-}
-
-pub fn export_stl_dialog(default_name: &str) -> Option<PathBuf> {
-    rfd::FileDialog::new()
-        .add_filter("STL Mesh", &["stl"])
-        .set_file_name(default_name)
-        .save_file()
-}
-
-pub fn export_glb_dialog() -> Option<PathBuf> {
-    rfd::FileDialog::new()
-        .add_filter("glTF 2.0 Binary", &["glb"])
-        .set_file_name("board.glb")
-        .save_file()
-}
+use crate::web_io::{
+    request_export_glb, request_load_settings, request_open_gerber_files, request_save_settings,
+    sample_pcb_files,
+};
 
 /// Integrated PhotoCraft-style dark title bar containing the menu bar on the left,
 /// document/app title in the center, and native-styled window captions on the right.
@@ -100,7 +62,12 @@ pub fn title_bar_ui(
 pub fn menu_bar_ui(ui: &mut Ui, state: &mut AppState, i18n: &I18n, supported_msaa: &[u32]) {
     let mut file_cmds: Vec<AppCommand> = Vec::new();
     let mut view_cmds: Vec<AppCommand> = Vec::new();
+    let mut want_open_files = false;
+    let mut want_save_settings = false;
+    let mut want_load_settings = false;
+    let mut want_export_glb = false;
     let mut want_close_all_confirm = false;
+    #[cfg(not(target_arch = "wasm32"))]
     let mut want_exit = false;
 
     let has_layers = !state.layers.is_empty();
@@ -125,35 +92,34 @@ pub fn menu_bar_ui(ui: &mut Ui, state: &mut AppState, i18n: &I18n, supported_msa
                 .shortcut("Ctrl+O")
                 .show(ui)
                 .ran
-                && let Some(paths) = open_files_dialog()
             {
-                file_cmds.push(AppCommand::OpenFiles(paths));
+                want_open_files = true;
+            }
+            if MenuItem::new("Load Sample PCB").show(ui).ran {
+                file_cmds.push(AppCommand::OpenMemoryFiles(sample_pcb_files()));
             }
             Divider::horizontal().show(ui);
             if MenuItem::new(i18n.tr_owned("menu.file.save_settings"))
                 .shortcut("Ctrl+S")
                 .show(ui)
                 .ran
-                && let Some(path) = save_settings_dialog()
             {
-                file_cmds.push(AppCommand::SaveSettingsTo(path));
+                want_save_settings = true;
             }
             if MenuItem::new(i18n.tr_owned("menu.file.load_settings"))
                 .shortcut("Ctrl+L")
                 .show(ui)
                 .ran
-                && let Some(path) = load_settings_dialog()
             {
-                file_cmds.push(AppCommand::LoadSettingsFrom(path));
+                want_load_settings = true;
             }
             Divider::horizontal().show(ui);
             if MenuItem::new("Export 3D Board (GLB)...")
                 .enabled(has_layers)
                 .show(ui)
                 .ran
-                && let Some(out_path) = export_glb_dialog()
             {
-                file_cmds.push(AppCommand::ExportGlb { out_path });
+                want_export_glb = true;
             }
             Divider::horizontal().show(ui);
             if MenuItem::new(i18n.tr_owned("menu.file.close_all"))
@@ -171,13 +137,16 @@ pub fn menu_bar_ui(ui: &mut Ui, state: &mut AppState, i18n: &I18n, supported_msa
             {
                 file_cmds.push(AppCommand::TogglePreferences);
             }
-            Divider::horizontal().show(ui);
-            if MenuItem::new(i18n.tr_owned("menu.file.exit"))
-                .shortcut("Alt+F4")
-                .show(ui)
-                .ran
+            #[cfg(not(target_arch = "wasm32"))]
             {
-                want_exit = true;
+                Divider::horizontal().show(ui);
+                if MenuItem::new(i18n.tr_owned("menu.file.exit"))
+                    .shortcut("Alt+F4")
+                    .show(ui)
+                    .ran
+                {
+                    want_exit = true;
+                }
             }
         }),
         MenuTitle::new(view_label, |ui| {
@@ -417,6 +386,19 @@ pub fn menu_bar_ui(ui: &mut Ui, state: &mut AppState, i18n: &I18n, supported_msa
     for cmd in file_cmds.into_iter().chain(view_cmds) {
         state.dispatch(cmd);
     }
+    if want_open_files {
+        request_open_gerber_files(ui.ctx(), state);
+    }
+    if want_save_settings {
+        request_save_settings(ui.ctx(), state);
+    }
+    if want_load_settings {
+        request_load_settings(ui.ctx(), state);
+    }
+    if want_export_glb {
+        request_export_glb(state);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     if want_exit {
         ui.ctx().send_viewport_cmd(ViewportCommand::Close);
     }
@@ -425,6 +407,8 @@ pub fn menu_bar_ui(ui: &mut Ui, state: &mut AppState, i18n: &I18n, supported_msa
 /// Sleek PhotoCraft-style flat/ghost options bar with thin-stroke SVG icons and recessed dropdowns.
 pub fn toolbar_ui(ui: &mut Ui, state: &mut AppState, i18n: &I18n) {
     let mut pending_cmds: Vec<AppCommand> = Vec::new();
+    let mut want_open_files = false;
+    let mut want_export_glb = false;
     let mut want_close_all_confirm = false;
 
     let has_layers = !state.layers.is_empty();
@@ -478,9 +462,8 @@ pub fn toolbar_ui(ui: &mut Ui, state: &mut AppState, i18n: &I18n) {
                 .tooltip(i18n.tr_owned("toolbar.open.tooltip"))
                 .show(ui)
                 .clicked()
-                && let Some(paths) = open_files_dialog()
             {
-                pending_cmds.push(AppCommand::OpenFiles(paths));
+                want_open_files = true;
             }
             if Button::new(i18n.tr_owned("toolbar.clear"))
                 .variant(Variant::GHOST)
@@ -616,9 +599,8 @@ pub fn toolbar_ui(ui: &mut Ui, state: &mut AppState, i18n: &I18n) {
                     .tooltip("Export 3D board to glTF Binary (.glb)")
                     .show(ui)
                     .clicked()
-                    && let Some(out_path) = export_glb_dialog()
                 {
-                    pending_cmds.push(AppCommand::ExportGlb { out_path });
+                    want_export_glb = true;
                 }
             } else {
                 let prev_fx = flip_x;
@@ -693,6 +675,12 @@ pub fn toolbar_ui(ui: &mut Ui, state: &mut AppState, i18n: &I18n) {
     }
     for cmd in pending_cmds {
         state.dispatch(cmd);
+    }
+    if want_open_files {
+        request_open_gerber_files(ui.ctx(), state);
+    }
+    if want_export_glb {
+        request_export_glb(state);
     }
 }
 
@@ -981,8 +969,12 @@ pub fn dialogs_ui(ui: &mut Ui, state: &mut AppState, i18n: &I18n, supported_msaa
         let prev_stl = stl_quality;
         let prev_lang = lang.clone();
 
+        // Disable craft-ui's automatic body scroll when the viewport easily fits the dialog
+        // (~480 pt tall), avoiding a zero-epsilon fractional-DPI rounding scrollbar at e.g. 110% zoom.
+        let needs_scroll = ui.ctx().content_rect().height() < 560.0;
         Dialog::new(i18n.tr_owned("prefs.title"))
             .modeless()
+            .overlay(|o| o.body_scroll(needs_scroll))
             .opened(Bind::bound(&mut open))
             .buttons(vec![FooterButton::new(
                 i18n.tr_owned("prefs.close"),
@@ -1078,15 +1070,43 @@ pub fn dialogs_ui(ui: &mut Ui, state: &mut AppState, i18n: &I18n, supported_msaa
                             Field::new(i18n.tr_owned("prefs.overlays")).show(ui, |ui, _| {
                                 ui.vertical(|ui| {
                                     ui.spacing_mut().item_spacing.y = 4.0;
-                                    Checkbox::new(Bind::bound(&mut show_axes))
-                                        .label(i18n.tr_owned("prefs.overlay.axes"))
-                                        .show(ui);
-                                    Checkbox::new(Bind::bound(&mut show_extent))
-                                        .label(i18n.tr_owned("prefs.overlay.extent"))
-                                        .show(ui);
-                                    Checkbox::new(Bind::bound(&mut show_toolbar))
-                                        .label(i18n.tr_owned("prefs.overlay.toolbar"))
-                                        .show(ui);
+                                    let mut checkbox_row = |val: &mut bool, label: String| {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            Checkbox::new(Bind::bound(val))
+                                                .label(label.clone())
+                                                .show(ui);
+                                            let r = ui
+                                                .scope(|ui| {
+                                                    Text::new(label)
+                                                        .role(TypeRole::Label)
+                                                        .show(ui);
+                                                })
+                                                .response;
+                                            if ui
+                                                .interact(
+                                                    r.rect,
+                                                    r.id.with("toggle"),
+                                                    Sense::click(),
+                                                )
+                                                .clicked()
+                                            {
+                                                *val = !*val;
+                                            }
+                                        });
+                                    };
+                                    checkbox_row(
+                                        &mut show_axes,
+                                        i18n.tr_owned("prefs.overlay.axes"),
+                                    );
+                                    checkbox_row(
+                                        &mut show_extent,
+                                        i18n.tr_owned("prefs.overlay.extent"),
+                                    );
+                                    checkbox_row(
+                                        &mut show_toolbar,
+                                        i18n.tr_owned("prefs.overlay.toolbar"),
+                                    );
                                 });
                             });
                         });
@@ -1150,6 +1170,7 @@ pub fn dialogs_ui(ui: &mut Ui, state: &mut AppState, i18n: &I18n, supported_msaa
     if state.show_close_all_confirm {
         let mut open = state.show_close_all_confirm;
         let out = Dialog::prompt(i18n.tr_owned("dialog.close_all.title"))
+            .overlay(|o| o.body_scroll(false))
             .opened(Bind::bound(&mut open))
             .buttons(vec![
                 FooterButton::new(i18n.tr_owned("dialog.no"), DialogRole::Cancel),

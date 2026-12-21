@@ -204,7 +204,7 @@ impl Pcb3dModelGpuState {
             ],
         })];
 
-        let make = |label, blend, depth_write, cull| {
+        let make = |label, blend, depth_write, cull, bias| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&pl),
@@ -236,7 +236,7 @@ impl Pcb3dModelGpuState {
                     depth_write_enabled: Some(depth_write),
                     depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
                     stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
+                    bias,
                 }),
                 multisample: wgpu::MultisampleState {
                     count: msaa_samples,
@@ -248,18 +248,32 @@ impl Pcb3dModelGpuState {
             })
         };
 
-        let opaque = make("pcb3d_model_opaque", None, true, Some(wgpu::Face::Back));
+        let opaque = make(
+            "pcb3d_model_opaque",
+            None,
+            true,
+            Some(wgpu::Face::Back),
+            wgpu::DepthBiasState::default(),
+        );
+        // Tiny positive Reverse-Z depth bias so translucent soldermask cleanly wins coplanar
+        // vertical wall ties against copper along shared drill-hole & board-edge contours.
         let mask_blend = make(
             "pcb3d_model_mask_blend",
             Some(wgpu::BlendState::ALPHA_BLENDING),
             true,
             Some(wgpu::Face::Back),
+            wgpu::DepthBiasState {
+                constant: 4,
+                slope_scale: 1.5,
+                clamp: 0.0,
+            },
         );
         let shadow = make(
             "pcb3d_model_shadow",
             Some(wgpu::BlendState::ALPHA_BLENDING),
             false,
             None,
+            wgpu::DepthBiasState::default(),
         );
         (opaque, mask_blend, shadow)
     }

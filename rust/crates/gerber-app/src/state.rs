@@ -40,8 +40,10 @@ pub struct MeasureState {
 #[derive(Clone, Debug)]
 pub enum AppCommand {
     OpenFiles(Vec<PathBuf>),
+    OpenMemoryFiles(Vec<(String, Vec<u8>)>),
     SaveSettingsTo(PathBuf),
     LoadSettingsFrom(PathBuf),
+    LoadSettingsJson(String),
     CloseAllLayers,
     TogglePreferences,
     FitToViewport,
@@ -67,6 +69,7 @@ pub enum AppCommand {
     DeleteLayer(u64),
     ReorderLayer { dragged_id: u64, target_id: u64, before: bool },
     ExportStl { layer_id: u64, out_path: PathBuf },
+    ExportStlDownload { layer_id: u64 },
     Toggle3dView,
     Set3dView(bool),
     Set3dMode(View3dMode),
@@ -79,6 +82,7 @@ pub enum AppCommand {
     Set3dProjection(ProjectionMode),
     Set3dThickness(f32),
     ExportGlb { out_path: PathBuf },
+    ExportGlbDownload,
 }
 
 pub struct AppState {
@@ -111,6 +115,8 @@ pub struct AppState {
     pub view3d: Pcb3dState,
 
     pub removed_gpu_layers: Vec<u64>,
+    /// Completed in-memory exports `(filename, mime, bytes)` queued for browser download on web.
+    pub pending_downloads: Vec<(String, &'static str, Vec<u8>)>,
 
     next_layer_id: u64,
     next_fallback_color: usize,
@@ -150,6 +156,7 @@ impl AppState {
             status_message: None,
             view3d: Pcb3dState::default(),
             removed_gpu_layers: Vec::new(),
+            pending_downloads: Vec::new(),
             next_layer_id: 1,
             next_fallback_color: 0,
             jobs: JobRunner::new(),
@@ -158,8 +165,15 @@ impl AppState {
 
     pub fn new() -> Self {
         let mut state = Self::new_empty();
-        let settings_path = state.settings_path.clone();
-        if let Some(loaded) = Settings::load_from_path(&settings_path) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let settings_path = state.settings_path.clone();
+            if let Some(loaded) = Settings::load_from_path(&settings_path) {
+                state.apply_loaded_settings(loaded);
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        if let Some(loaded) = Settings::load_web_storage() {
             state.apply_loaded_settings(loaded);
         }
         state
@@ -243,9 +257,23 @@ impl AppState {
     }
 
     pub fn save_settings_default(&mut self) {
-        let save_files = self.jobs.active_loads() == 0;
-        let path = self.settings_path.clone();
-        self.save_settings_to(&path, save_files);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let save_files = self.jobs.active_loads() == 0;
+            let path = self.settings_path.clone();
+            self.save_settings_to(&path, save_files);
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.sync_3d_to_settings();
+            self.settings.files.clear();
+            self.settings.save_web_storage();
+        }
+    }
+
+    pub fn export_settings_json(&mut self) -> Result<String, String> {
+        self.sync_3d_to_settings();
+        self.settings.to_json_string().map_err(|e| e.to_string())
     }
 
     pub fn save_settings_to(&mut self, path: &Path, save_files: bool) {
@@ -278,6 +306,27 @@ impl AppState {
         let id = self.next_layer_id;
         self.next_layer_id += 1;
         self.jobs.spawn_load_gerber(id, setting);
+    }
+
+    pub fn open_memory_files(&mut self, files: Vec<(String, Vec<u8>)>) {
+        for (name, bytes) in files {
+            let color = FALLBACK_LAYER_COLORS[self.next_fallback_color % FALLBACK_LAYER_COLORS.len()];
+            self.next_fallback_color += 1;
+            let id = self.next_layer_id;
+            self.next_layer_id += 1;
+            self.jobs.spawn_load_gerber_bytes(
+                id,
+                name.clone(),
+                bytes,
+                LayerSetting {
+                    filename: name,
+                    color: color_to_string(color),
+                    visible: true,
+                    inverted: false,
+                    index: -1,
+                },
+            );
+        }
     }
 
     pub fn open_paths(&mut self, paths: Vec<PathBuf>) {
@@ -389,6 +438,15 @@ impl AppState {
                         self.status_message = Some(format!("GLB export failed: {}", e));
                     }
                 },
+                JobResult::DownloadReady {
+                    filename,
+                    mime,
+                    bytes,
+                    summary,
+                } => {
+                    self.pending_downloads.push((filename, mime, bytes));
+                    self.status_message = Some(summary);
+                }
             }
         }
         if loaded_any {
@@ -580,9 +638,15 @@ impl AppState {
     pub fn dispatch(&mut self, cmd: AppCommand) {
         match cmd {
             AppCommand::OpenFiles(paths) => self.open_paths(paths),
+            AppCommand::OpenMemoryFiles(files) => self.open_memory_files(files),
             AppCommand::SaveSettingsTo(path) => self.save_settings_to(&path, true),
             AppCommand::LoadSettingsFrom(path) => {
                 if let Some(s) = Settings::load_from_path(&path) {
+                    self.apply_loaded_settings(s);
+                }
+            }
+            AppCommand::LoadSettingsJson(json) => {
+                if let Some(s) = Settings::load_from_json_str(&json) {
                     self.apply_loaded_settings(s);
                 }
             }
@@ -591,6 +655,7 @@ impl AppState {
                 for l in self.layers.drain(..) {
                     self.removed_gpu_layers.push(l.id);
                 }
+                self.jobs.notify_layers_cleared();
                 self.view3d.mesh = std::sync::Arc::new(gerber_3d::PcbMeshData::default());
                 self.view3d.mesh_rev = self.view3d.mesh_rev.wrapping_add(1).max(1);
                 self.view3d.mesh_dirty = true;
@@ -612,6 +677,7 @@ impl AppState {
                         let br = self.active_3d_board_rect();
                         if br.width() > 1e-3 && br.height() > 1e-3 {
                             self.view3d.camera.fit_board(br.width(), br.height());
+                            self.view3d.orbit_pivot = None;
                         }
                     } else {
                         self.fit_to_viewport();
@@ -720,6 +786,7 @@ impl AppState {
                 if let Some(pos) = self.layers.iter().position(|l| l.id == id) {
                     self.layers.remove(pos);
                     self.removed_gpu_layers.push(id);
+                    self.jobs.notify_layer_removed(id);
                 }
                 self.update_board_extent();
                 self.view3d.mesh_dirty = true;
@@ -750,6 +817,14 @@ impl AppState {
                     let src = l.filename().to_owned();
                     let q = TesselationQuality::from_index(self.settings.tesselation_quality);
                     self.jobs.spawn_export_stl(out_path, src, q);
+                }
+            }
+            AppCommand::ExportStlDownload { layer_id } => {
+                if let Some(l) = self.layer_by_id(layer_id) {
+                    let fname = format!("{}.stl", l.name);
+                    let file = std::sync::Arc::clone(&l.file);
+                    let q = TesselationQuality::from_index(self.settings.tesselation_quality);
+                    self.jobs.spawn_export_stl_download(fname, file, q);
                 }
             }
             AppCommand::Toggle3dView => {
@@ -795,6 +870,7 @@ impl AppState {
                         .camera
                         .apply_preset(preset, ext.width().max(20.0), ext.height().max(20.0));
                 }
+                self.view3d.orbit_pivot = None;
             }
             AppCommand::Set3dSoldermask(preset) => {
                 self.view3d.settings.soldermask = preset;
@@ -886,6 +962,77 @@ impl AppState {
                         let mask_rgb = self.effective_3d_soldermask_rgb();
                         self.jobs.spawn_export_glb(
                             out_path,
+                            std::sync::Arc::clone(&self.view3d.mesh),
+                            mask_rgb,
+                            finish_rgb,
+                            self.view3d.settings.substrate_color,
+                        );
+                    }
+                }
+            }
+            AppCommand::ExportGlbDownload => {
+                if !self.layers.is_empty() {
+                    let (finish_rgb, _) = self.view3d.settings.finish.material();
+                    if self.view3d.settings.mode == View3dMode::Model {
+                        if self.view3d.model.substrate.vertices.is_empty()
+                            || self.view3d.model_dirty
+                        {
+                            let input = self.build_pcb3d_model_input();
+                            let model = gerber_3d::build_pcb_model(&input);
+                            self.view3d.model = std::sync::Arc::new(model);
+                            self.view3d.model_rev = self.view3d.model_rev.wrapping_add(1).max(1);
+                            self.view3d.model_dirty = false;
+                            self.view3d.model_building = false;
+                        }
+                        let (mut top_mask, mut bot_mask) = self.effective_3d_soldermask_colors();
+                        if self.view3d.settings.soldermask != SoldermaskPreset::FromLayer {
+                            top_mask[3] = 0.78;
+                            bot_mask[3] = 0.78;
+                        }
+                        self.jobs.spawn_export_model_glb_download(
+                            "board.glb".to_owned(),
+                            std::sync::Arc::clone(&self.view3d.model),
+                            top_mask,
+                            bot_mask,
+                            finish_rgb,
+                            self.view3d.settings.silkscreen_color,
+                            self.view3d.settings.substrate_color,
+                            self.view3d.settings.show_paste,
+                        );
+                    } else {
+                        if self.view3d.mesh.vertices.is_empty() || self.view3d.mesh_dirty {
+                            let outline = self
+                                .outline_layer_id()
+                                .and_then(|id| self.layer_by_id(id))
+                                .map(|l| l.geom.as_ref());
+                            let drills: Vec<&gerber_geom::LayerGeometry> = self
+                                .layers
+                                .iter()
+                                .filter(|l| {
+                                    let lt = l.layer_type();
+                                    lt.is_band(LayerType::DRILL)
+                                        || lt.is_band(LayerType::DRILL_TOP)
+                                        || lt.is_band(LayerType::DRILL_BOTTOM)
+                                })
+                                .map(|l| l.geom.as_ref())
+                                .collect();
+                            let q = self.view3d.settings.curve_quality.to_tesselation_quality();
+                            let mesh = gerber_3d::build_pcb_mesh_with_options(
+                                outline,
+                                &drills,
+                                self.camera.board_extent,
+                                self.view3d.settings.thickness_mm,
+                                q.max_deviation_mm(),
+                                q.max_angle_deg(),
+                                None,
+                            );
+                            self.view3d.mesh = std::sync::Arc::new(mesh);
+                            self.view3d.mesh_rev = self.view3d.mesh_rev.wrapping_add(1).max(1);
+                            self.view3d.mesh_dirty = false;
+                        }
+                        let mask_rgb = self.effective_3d_soldermask_rgb();
+                        self.jobs.spawn_export_glb_download(
+                            "board.glb".to_owned(),
                             std::sync::Arc::clone(&self.view3d.mesh),
                             mask_rgb,
                             finish_rgb,
@@ -1049,11 +1196,11 @@ impl AppState {
             .any(|(a, b)| !b.is_finite() || (a - b).abs() > 1e-4);
         if moved {
             self.view3d.lod_camera_sig = sig;
-            self.view3d.lod_last_moved = Some(std::time::Instant::now());
+            self.view3d.lod_last_moved = Some(web_time::Instant::now());
             return true;
         }
         if let Some(t) = self.view3d.lod_last_moved
-            && t.elapsed() < std::time::Duration::from_millis(140)
+            && t.elapsed() < std::time::Duration::from_millis(280)
         {
             return true;
         }
@@ -1152,15 +1299,99 @@ impl AppState {
         let dev_mm = (mm_per_px as f64 * 0.25).clamp(0.00005, 0.0006);
         let max_angle_deg = (1.8 + 1.8 * zoom_ratio.sqrt() as f64).clamp(1.8, 3.6);
 
+        self.view3d.model_lod_building = true;
+        let generation = self.view3d.model_lod_gen;
+        #[cfg(target_arch = "wasm32")]
+        {
+            let mut spec = self.build_worker_model_spec(true, generation, mm_per_px);
+            spec.custom_limits = Some((dev_mm, max_angle_deg));
+            spec.clip_rect = Some(roi);
+            if self.jobs.try_worker_build_model(spec) {
+                return false;
+            }
+        }
         let mut input = self.build_pcb3d_model_input();
         input.custom_limits = Some((dev_mm, max_angle_deg));
         input.clip_rect = Some(roi);
-
-        self.view3d.model_lod_building = true;
-        let generation = self.view3d.model_lod_gen;
         self.jobs
             .spawn_build_pcb3d_model_lod(generation, input, mm_per_px, roi);
         false
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn build_worker_model_spec(
+        &self,
+        is_lod: bool,
+        generation: u64,
+        mm_per_px: f32,
+    ) -> crate::web_worker::WorkerModelSpec {
+        let outline_id = self.outline_layer_id();
+        let mut drill_ids = Vec::new();
+        let mut top_copper = Vec::new();
+        let mut top_mask = Vec::new();
+        let mut top_silk = Vec::new();
+        let mut top_paste = Vec::new();
+        let mut bottom_copper = Vec::new();
+        let mut bottom_mask = Vec::new();
+        let mut bottom_silk = Vec::new();
+        let mut bottom_paste = Vec::new();
+        let mut inner_copper = Vec::new();
+
+        for layer in &self.layers {
+            let lt = layer.layer_type();
+            if lt.is_band(LayerType::DRILL)
+                || lt.is_band(LayerType::DRILL_TOP)
+                || lt.is_band(LayerType::DRILL_BOTTOM)
+            {
+                drill_ids.push(layer.id);
+                continue;
+            }
+            if !layer.visible {
+                continue;
+            }
+            let id = layer.id;
+            if lt.is_band(LayerType::COPPER_TOP) || lt.is_band(LayerType::PADS_TOP) {
+                top_copper.push(id);
+            } else if lt.is_band(LayerType::SOLDERMASK_TOP) {
+                top_mask.push(id);
+            } else if lt.is_band(LayerType::OVERLAY_TOP) {
+                top_silk.push(id);
+            } else if lt.is_band(LayerType::PASTE_TOP) {
+                top_paste.push(id);
+            } else if lt.is_band(LayerType::COPPER_BOTTOM) || lt.is_band(LayerType::PADS_BOTTOM) {
+                bottom_copper.push(id);
+            } else if lt.is_band(LayerType::SOLDERMASK_BOTTOM) {
+                bottom_mask.push(id);
+            } else if lt.is_band(LayerType::OVERLAY_BOTTOM) {
+                bottom_silk.push(id);
+            } else if lt.is_band(LayerType::PASTE_BOTTOM) {
+                bottom_paste.push(id);
+            } else if lt.is_band(LayerType::COPPER_INNER) {
+                inner_copper.push(id);
+            }
+        }
+
+        crate::web_worker::WorkerModelSpec {
+            is_lod,
+            generation,
+            mm_per_px,
+            outline_id,
+            drill_ids,
+            fallback_extent: self.camera.board_extent,
+            thickness_mm: self.view3d.settings.thickness_mm,
+            quality_idx: self.view3d.settings.curve_quality.to_tesselation_quality() as i32,
+            custom_limits: None,
+            clip_rect: None,
+            top_copper,
+            top_mask,
+            top_silk,
+            top_paste,
+            bottom_copper,
+            bottom_mask,
+            bottom_silk,
+            bottom_paste,
+            inner_copper,
+        }
     }
 
     /// Triggers an asynchronous rebuild of the Altium-style physical 3D vector model when dirty.
@@ -1170,6 +1401,13 @@ impl AppState {
         }
         self.view3d.model_dirty = false;
         self.view3d.model_building = true;
+        #[cfg(target_arch = "wasm32")]
+        {
+            let spec = self.build_worker_model_spec(false, 0, 0.0);
+            if self.jobs.try_worker_build_model(spec) {
+                return;
+            }
+        }
         let input = self.build_pcb3d_model_input();
         self.jobs.spawn_build_pcb3d_model(input);
     }
@@ -1180,6 +1418,30 @@ impl AppState {
             return;
         }
         self.view3d.mesh_dirty = false;
+        #[cfg(target_arch = "wasm32")]
+        {
+            let outline_id = self.outline_layer_id();
+            let drill_ids: Vec<u64> = self
+                .layers
+                .iter()
+                .filter(|l| {
+                    let lt = l.layer_type();
+                    lt.is_band(LayerType::DRILL)
+                        || lt.is_band(LayerType::DRILL_TOP)
+                        || lt.is_band(LayerType::DRILL_BOTTOM)
+                })
+                .map(|l| l.id)
+                .collect();
+            if self.jobs.try_worker_build_mesh(
+                outline_id,
+                drill_ids,
+                self.camera.board_extent,
+                self.view3d.settings.thickness_mm,
+                self.view3d.settings.curve_quality.to_tesselation_quality(),
+            ) {
+                return;
+            }
+        }
         let outline_geom = self
             .outline_layer_id()
             .and_then(|id| self.layer_by_id(id))
@@ -1227,6 +1489,24 @@ impl AppState {
     pub fn effective_3d_soldermask_rgb(&self) -> [f32; 3] {
         let c = self.effective_3d_soldermask_colors().0;
         [c[0], c[1], c[2]]
+    }
+
+    /// Returns the 3D world-space orbit pivot under viewport pixel `(vp_x, vp_y)` (top-left origin):
+    /// the hit point on the PCB if the cursor is over the board, or the nearest point on the PCB
+    /// if the cursor is off in space.
+    pub fn pick_3d_orbit_pivot(&self, vp_x: f32, vp_y: f32, vp_w: f32, vp_h: f32) -> [f32; 3] {
+        let br = self.active_3d_board_rect();
+        if br.width() <= 1e-4 || br.height() <= 1e-4 {
+            return self.view3d.camera.target;
+        }
+        let half_extents = [
+            (br.width() * 0.5) as f32,
+            (br.height() * 0.5) as f32,
+            (self.active_3d_thickness_mm() * 0.5).max(0.05),
+        ];
+        self.view3d
+            .camera
+            .pick_orbit_pivot(vp_x, vp_y, vp_w, vp_h, half_extents)
     }
 
     /// Ray-casts through `(vp_x, vp_y)` (top-left origin) onto the top (`+t/2`) or bottom (`-t/2`)

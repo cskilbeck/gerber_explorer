@@ -13,7 +13,28 @@ use i_overlay::core::fill_rule::FillRule;
 use i_overlay::core::overlay_rule::OverlayRule;
 use i_overlay::float::single::SingleFloatOverlay;
 use i_triangle::float::triangulatable::Triangulatable;
+#[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn join_pair<A, B, FA, FB>(fa: FA, fb: FB) -> (A, B)
+where
+    FA: FnOnce() -> A + Send,
+    FB: FnOnce() -> B + Send,
+    A: Send,
+    B: Send,
+{
+    rayon::join(fa, fb)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn join_pair<A, B, FA, FB>(fa: FA, fb: FB) -> (A, B)
+where
+    FA: FnOnce() -> A,
+    FB: FnOnce() -> B,
+{
+    (fa(), fb())
+}
 
 use crate::pcb_mesh::{
     PCB_KIND_BOTTOM, PCB_KIND_PLATED_HOLE, PCB_KIND_TOP, PcbMeshData, PcbVertex,
@@ -143,14 +164,15 @@ fn resolve_gerber_group(
     if files.is_empty() {
         return Vec::new();
     }
-    let per_file: Vec<Shapes2d> = files
-        .par_iter()
-        .map(|f| {
-            let mut drawer = Gerber3dDrawer::with_limits(dev_mm, max_angle_deg, clip_rect);
-            drawer.set_gerber(f);
-            drawer.resolved_shapes
-        })
-        .collect();
+    let build_one = |f: &Arc<GerberFile>| {
+        let mut drawer = Gerber3dDrawer::with_limits(dev_mm, max_angle_deg, clip_rect);
+        drawer.set_gerber(f);
+        drawer.resolved_shapes
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let per_file: Vec<Shapes2d> = files.par_iter().map(build_one).collect();
+    #[cfg(target_arch = "wasm32")]
+    let per_file: Vec<Shapes2d> = files.iter().map(build_one).collect();
 
     let mut combined: Shapes2d = Vec::new();
     for shapes in per_file {
@@ -470,21 +492,21 @@ pub fn build_pcb_model(input: &PcbModelInput) -> PcbModelData {
         clipped_outers.overlay_as::<i64>(&drill_contours, OverlayRule::Difference, FillRule::NonZero)
     };
 
-    // 2. Resolve all Gerber layer groups in parallel using rayon
+    // 2. Resolve all Gerber layer groups in parallel using rayon on native (sequential on wasm32)
     let (
         (top_cu_raw, top_mask_open, top_silk_raw, top_paste_raw),
         (bot_cu_raw, bot_mask_open, bot_silk_raw, bot_paste_raw),
-    ) = rayon::join(
+    ) = join_pair(
         || {
-            let ((cu, mask), (silk, paste)) = rayon::join(
+            let ((cu, mask), (silk, paste)) = join_pair(
                 || {
-                    rayon::join(
+                    join_pair(
                         || resolve_gerber_group(&input.top_copper, dev_mm, max_angle_deg, poly_clip),
                         || resolve_gerber_group(&input.top_mask, dev_mm, max_angle_deg, poly_clip),
                     )
                 },
                 || {
-                    rayon::join(
+                    join_pair(
                         || resolve_gerber_group(&input.top_silk, dev_mm, max_angle_deg, poly_clip),
                         || resolve_gerber_group(&input.top_paste, dev_mm, max_angle_deg, poly_clip),
                     )
@@ -493,9 +515,9 @@ pub fn build_pcb_model(input: &PcbModelInput) -> PcbModelData {
             (cu, mask, silk, paste)
         },
         || {
-            let ((cu, mask), (silk, paste)) = rayon::join(
+            let ((cu, mask), (silk, paste)) = join_pair(
                 || {
-                    rayon::join(
+                    join_pair(
                         || {
                             resolve_gerber_group(
                                 &input.bottom_copper,
@@ -515,7 +537,7 @@ pub fn build_pcb_model(input: &PcbModelInput) -> PcbModelData {
                     )
                 },
                 || {
-                    rayon::join(
+                    join_pair(
                         || {
                             resolve_gerber_group(
                                 &input.bottom_silk,
@@ -693,11 +715,11 @@ pub fn build_pcb_model(input: &PcbModelInput) -> PcbModelData {
         (cu_bucket, pad_bucket, mask_bucket, silk_bucket, paste_bucket)
     };
 
-    // 3. Build Top, Bottom, and Inner Copper layers in parallel!
+    // 3. Build Top, Bottom, and Inner Copper layers in parallel on native (sequential on wasm32)
     let (((top_copper, top_pads, top_mask, top_silk, top_paste), (bottom_copper, bottom_pads, bottom_mask, bottom_silk, bottom_paste)), inner_copper) =
-        rayon::join(
+        join_pair(
             || {
-                rayon::join(
+                join_pair(
                     || {
                         build_side(
                             true,
@@ -721,36 +743,49 @@ pub fn build_pcb_model(input: &PcbModelInput) -> PcbModelData {
                 )
             },
             || {
-                input
-                    .inner_copper
-                    .par_iter()
-                    .take(6)
-                    .map(|f| {
-                        let mut drawer =
-                            Gerber3dDrawer::with_limits(dev_mm, max_angle_deg, poly_clip);
-                        drawer.set_gerber(f);
-                        let clipped = if drawer.resolved_shapes.is_empty() {
-                            Vec::new()
-                        } else {
-                            drawer.resolved_shapes.overlay_as::<i64>(
-                                &board_poly,
-                                OverlayRule::Intersect,
-                                FillRule::NonZero,
-                            )
-                        };
-                        let h = COPPER_THICKNESS_MM * 0.5;
-                        extrude_shapes_to_bucket(
-                            &clipped,
-                            -h,
-                            h,
-                            board_rect,
-                            PCB_KIND_TOP,
-                            true,
-                            true,
-                            poly_clip,
+                let build_inner = |f: &Arc<GerberFile>| {
+                    let mut drawer =
+                        Gerber3dDrawer::with_limits(dev_mm, max_angle_deg, poly_clip);
+                    drawer.set_gerber(f);
+                    let clipped = if drawer.resolved_shapes.is_empty() {
+                        Vec::new()
+                    } else {
+                        drawer.resolved_shapes.overlay_as::<i64>(
+                            &board_poly,
+                            OverlayRule::Intersect,
+                            FillRule::NonZero,
                         )
-                    })
-                    .collect::<Vec<_>>()
+                    };
+                    let h = COPPER_THICKNESS_MM * 0.5;
+                    extrude_shapes_to_bucket(
+                        &clipped,
+                        -h,
+                        h,
+                        board_rect,
+                        PCB_KIND_TOP,
+                        true,
+                        true,
+                        poly_clip,
+                    )
+                };
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    input
+                        .inner_copper
+                        .par_iter()
+                        .take(6)
+                        .map(build_inner)
+                        .collect::<Vec<_>>()
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    input
+                        .inner_copper
+                        .iter()
+                        .take(6)
+                        .map(build_inner)
+                        .collect::<Vec<_>>()
+                }
             },
         );
 
@@ -774,11 +809,10 @@ pub fn build_pcb_model(input: &PcbModelInput) -> PcbModelData {
     }
 }
 
-/// Exports the full physical 3D vector PCB stackup (FR-4 substrate, plated holes, copper traces,
-/// metallic pads, cut-window soldermask, silkscreen, and optional paste) to glTF 2.0 `.glb`.
+/// Exports the full physical 3D vector PCB stackup to an in-memory glTF 2.0 `.glb` buffer.
+/// Returns `(glb_bytes, total_triangles)`.
 #[allow(clippy::too_many_arguments)]
-pub fn export_model_glb(
-    path: &Path,
+pub fn export_model_glb_bytes(
     model: &PcbModelData,
     top_mask_rgba: [f32; 4],
     bot_mask_rgba: [f32; 4],
@@ -786,7 +820,7 @@ pub fn export_model_glb(
     silk_rgb: [f32; 3],
     substrate_rgb: [f32; 3],
     show_paste: bool,
-) -> std::io::Result<usize> {
+) -> std::io::Result<(Vec<u8>, usize)> {
     if model.substrate.vertices.is_empty() {
         return Err(std::io::Error::other("no 3D model mesh to export"));
     }
@@ -968,17 +1002,44 @@ pub fn export_model_glb(
     }
 
     let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(&0x4654_6C67u32.to_le_bytes());
+    out.extend_from_slice(&2u32.to_le_bytes());
+    out.extend_from_slice(&(total_len as u32).to_le_bytes());
+    out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+    out.extend_from_slice(&json_bytes);
+    out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    out.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+    out.extend_from_slice(&bin);
+    Ok((out, total_tris))
+}
+
+/// Exports the full physical 3D vector PCB stackup (FR-4 substrate, plated holes, copper traces,
+/// metallic pads, cut-window soldermask, silkscreen, and optional paste) to glTF 2.0 `.glb`.
+#[allow(clippy::too_many_arguments)]
+pub fn export_model_glb(
+    path: &Path,
+    model: &PcbModelData,
+    top_mask_rgba: [f32; 4],
+    bot_mask_rgba: [f32; 4],
+    finish_rgb: [f32; 3],
+    silk_rgb: [f32; 3],
+    substrate_rgb: [f32; 3],
+    show_paste: bool,
+) -> std::io::Result<usize> {
+    let (bytes, total_tris) = export_model_glb_bytes(
+        model,
+        top_mask_rgba,
+        bot_mask_rgba,
+        finish_rgb,
+        silk_rgb,
+        substrate_rgb,
+        show_paste,
+    )?;
     let file = std::fs::File::create(path)?;
     let mut w = std::io::BufWriter::new(file);
-    w.write_all(&0x4654_6C67u32.to_le_bytes())?;
-    w.write_all(&2u32.to_le_bytes())?;
-    w.write_all(&(total_len as u32).to_le_bytes())?;
-    w.write_all(&(json_bytes.len() as u32).to_le_bytes())?;
-    w.write_all(&0x4E4F_534Au32.to_le_bytes())?;
-    w.write_all(&json_bytes)?;
-    w.write_all(&(bin.len() as u32).to_le_bytes())?;
-    w.write_all(&0x004E_4942u32.to_le_bytes())?;
-    w.write_all(&bin)?;
+    w.write_all(&bytes)?;
     w.flush()?;
     Ok(total_tris)
 }

@@ -12,7 +12,7 @@ use gerber_gpu::{
 };
 use gerber_lib::{LayerType, Rect, Vec2d};
 
-use crate::chrome::open_files_dialog;
+use crate::web_io::request_open_gerber_files;
 
 const COLOR_AXIS: u32 = 0x8000_0000;
 const COLOR_EXTENT: u32 = 0xff00_8080;
@@ -170,26 +170,53 @@ fn handle_3d_pointer(ui: &mut Ui, state: &mut AppState, rect: egui::Rect, respon
     let delta = ui.input(|i| i.pointer.delta());
     if response.dragged_by(PointerButton::Primary) {
         if ui.input(|i| i.modifiers.shift) {
+            state.view3d.orbit_pivot = None;
             state.view3d.camera.pan(delta.x, delta.y, rect.height());
             ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
         } else {
-            state.view3d.camera.orbit(delta.x, delta.y);
+            let pivot = if let Some(p) = state.view3d.orbit_pivot {
+                p
+            } else {
+                let start_pos = if response.drag_started_by(PointerButton::Primary) {
+                    ui.input(|i| i.pointer.press_origin())
+                        .or_else(|| response.interact_pointer_pos())
+                        .unwrap_or_else(|| rect.center())
+                } else {
+                    response
+                        .interact_pointer_pos()
+                        .or_else(|| ui.input(|i| i.pointer.hover_pos()))
+                        .unwrap_or_else(|| rect.center())
+                };
+                let p = state.pick_3d_orbit_pivot(
+                    start_pos.x - rect.min.x,
+                    start_pos.y - rect.min.y,
+                    rect.width(),
+                    rect.height(),
+                );
+                state.view3d.orbit_pivot = Some(p);
+                p
+            };
+            state.view3d.camera.orbit_around(delta.x, delta.y, pivot);
             ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
         }
     } else if response.dragged_by(PointerButton::Secondary)
         || response.dragged_by(PointerButton::Middle)
     {
+        state.view3d.orbit_pivot = None;
         state.view3d.camera.pan(delta.x, delta.y, rect.height());
         ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
-    } else if response.clicked_by(PointerButton::Primary)
-        && let Some(pos) = response.interact_pointer_pos()
-    {
-        state.pick_3d_at(
-            pos.x - rect.min.x,
-            pos.y - rect.min.y,
-            rect.width(),
-            rect.height(),
-        );
+    } else {
+        state.view3d.orbit_pivot = None;
+        if response.clicked_by(PointerButton::Primary)
+            && let Some(pos) = response.interact_pointer_pos()
+        {
+            state.pick_3d_at(
+                pos.x - rect.min.x,
+                pos.y - rect.min.y,
+                rect.width(),
+                rect.height(),
+            );
+        }
     }
 
     let hover_pos = ui.input(|i| i.pointer.hover_pos());
@@ -243,12 +270,11 @@ fn handle_keyboard(
     request_save_settings: &mut bool,
     request_load_settings: &mut bool,
 ) {
+    let mut want_open = false;
     ui.input(|i| {
         let cmd = i.modifiers.command;
         if cmd && i.key_pressed(Key::O) {
-            if let Some(paths) = open_files_dialog() {
-                state.dispatch(AppCommand::OpenFiles(paths));
-            }
+            want_open = true;
         } else if cmd && i.key_pressed(Key::S) {
             *request_save_settings = true;
         } else if cmd && i.key_pressed(Key::L) {
@@ -316,6 +342,9 @@ fn handle_keyboard(
             }
         }
     });
+    if want_open {
+        request_open_gerber_files(ui.ctx(), state);
+    }
 }
 
 fn sync_gpu_layers(state: &mut AppState) -> Vec<LayerSyncEntry> {

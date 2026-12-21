@@ -17,11 +17,12 @@ use gerber_lib::{
     GerberApertureState, GerberApertureType, GerberInterpolation, GerberPolarity, LayerType,
 };
 
-use crate::chrome::{craft_color_swatch, export_stl_dialog, open_files_dialog};
+use crate::chrome::craft_color_swatch;
 use crate::i18n::{FmtArg, I18n};
 use crate::icons::{
     ICON_ADD, ICON_CLOSE, ICON_EYE, ICON_EYE_OFF, ICON_INVERT, ICON_OUTLINE, svg_icon,
 };
+use crate::web_io::{request_export_stl, request_open_gerber_files};
 
 pub fn layers_panel_ui(ui: &mut Ui, state: &mut AppState, i18n: &I18n) {
     let env = Env::of(ui);
@@ -33,6 +34,8 @@ pub fn layers_panel_ui(ui: &mut Ui, state: &mut AppState, i18n: &I18n) {
     let state_hover = rgba_color(colors.state.hover);
     let label_size = env.tokens.typography.label.size;
     let mut pending_cmds: Vec<AppCommand> = Vec::new();
+    let mut want_open_files = false;
+    let mut want_export_stl: Option<(u64, String)> = None;
 
     // Header bar: layer count + Isolated indicator + Add button
     ui.horizontal(|ui| {
@@ -56,9 +59,8 @@ pub fn layers_panel_ui(ui: &mut Ui, state: &mut AppState, i18n: &I18n) {
                 .tooltip(i18n.tr_owned("layers.add.tooltip"))
                 .show(ui)
                 .clicked()
-                && let Some(paths) = open_files_dialog()
             {
-                pending_cmds.push(AppCommand::OpenFiles(paths));
+                want_open_files = true;
             }
         });
     });
@@ -73,6 +75,9 @@ pub fn layers_panel_ui(ui: &mut Ui, state: &mut AppState, i18n: &I18n) {
             .show(ui);
         for cmd in pending_cmds {
             state.dispatch(cmd);
+        }
+        if want_open_files {
+            request_open_gerber_files(ui.ctx(), state);
         }
         return;
     }
@@ -195,13 +200,7 @@ pub fn layers_panel_ui(ui: &mut Ui, state: &mut AppState, i18n: &I18n) {
                                 }
                                 ui.separator();
                                 if ui.button(i18n.tr("layers.ctx.export_stl")).clicked() {
-                                    let default_name = format!("{layer_name}.stl");
-                                    if let Some(out_path) = export_stl_dialog(&default_name) {
-                                        pending_cmds.push(AppCommand::ExportStl {
-                                            layer_id,
-                                            out_path,
-                                        });
-                                    }
+                                    want_export_stl = Some((layer_id, layer_name.clone()));
                                     ui.close();
                                 }
                             });
@@ -283,6 +282,12 @@ pub fn layers_panel_ui(ui: &mut Ui, state: &mut AppState, i18n: &I18n) {
 
     for cmd in pending_cmds {
         state.dispatch(cmd);
+    }
+    if want_open_files {
+        request_open_gerber_files(ui.ctx(), state);
+    }
+    if let Some((lid, lname)) = want_export_stl {
+        request_export_stl(state, lid, &lname);
     }
 }
 

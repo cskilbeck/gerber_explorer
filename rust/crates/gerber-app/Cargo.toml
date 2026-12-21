@@ -14,7 +14,25 @@ gerber-geom.workspace = true
 gerber-3d.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-rayon.workspace = true
-directories.workspace = true
 web-time.workspace = true
 log.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rayon.workspace = true
+directories.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen.workspace = true
+js-sys.workspace = true
+web-sys = { workspace = true, features = [
+    "Window",
+    "Document",
+    "Element",
+    "Location",
+    "Storage",
+    "Worker",
+    "MessageEvent",
+    "Blob",
+    "BlobPropertyBag",
+    "Url",
+] }

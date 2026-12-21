@@ -96,8 +96,21 @@ pub fn layout_path_for_settings(settings_path: &Path) -> PathBuf {
 }
 
 pub fn load_dock_layout(path: &Path) -> DockWorkspace<GerberPanelId> {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return default_dock_layout();
+    #[cfg(not(target_arch = "wasm32"))]
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(_) => return default_dock_layout(),
+    };
+    #[cfg(target_arch = "wasm32")]
+    let text = {
+        let _ = path;
+        match web_sys::window()
+            .and_then(|w| w.local_storage().ok().flatten())
+            .and_then(|s| s.get_item("gerber_viewer.layout.v1").ok().flatten())
+        {
+            Some(t) => t,
+            None => return default_dock_layout(),
+        }
     };
     let Ok(mut saved) = serde_json::from_str::<DockWorkspace<GerberPanelId>>(&text) else {
         return default_dock_layout();
@@ -107,12 +120,23 @@ pub fn load_dock_layout(path: &Path) -> DockWorkspace<GerberPanelId> {
 }
 
 pub fn save_dock_layout(path: &Path, layout: &DockWorkspace<GerberPanelId>) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(json) = serde_json::to_string_pretty(layout)
-        && let Err(err) = std::fs::write(path, json)
+    let Ok(json) = serde_json::to_string_pretty(layout) else {
+        return;
+    };
+    #[cfg(not(target_arch = "wasm32"))]
     {
-        log::warn!("Failed to save dock layout to {:?}: {err}", path);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Err(err) = std::fs::write(path, json) {
+            log::warn!("Failed to save dock layout to {:?}: {err}", path);
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = path;
+        if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
+            let _ = storage.set_item("gerber_viewer.layout.v1", &json);
+        }
     }
 }

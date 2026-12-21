@@ -2,14 +2,17 @@
 
 pub mod pcb_mesh;
 pub mod pcb_model;
+pub mod wire;
 pub use pcb_mesh::{
     PCB_KIND_BOTTOM, PCB_KIND_EDGE, PCB_KIND_PLATED_HOLE, PCB_KIND_TOP, PCB_KIND_UNPLATED_HOLE,
     PcbMeshData, PcbVertex, build_pcb_mesh, build_pcb_mesh_with_options, export_glb,
+    export_glb_bytes,
 };
 pub use pcb_model::{
     COPPER_THICKNESS_MM, MASK_HEIGHT_MM, ModelMeshBucket, PASTE_THICKNESS_MM, PcbModelData,
-    PcbModelInput, SILK_THICKNESS_MM, build_pcb_model, export_model_glb,
+    PcbModelInput, SILK_THICKNESS_MM, build_pcb_model, export_model_glb, export_model_glb_bytes,
 };
+pub use wire::{decode_pcb_mesh, decode_pcb_model, encode_pcb_mesh, encode_pcb_model};
 
 use std::io::Write;
 use std::path::Path;
@@ -546,7 +549,7 @@ impl Gerber3dDrawer {
         }
     }
 
-    pub fn export_stl(&self, filepath: &Path) -> std::io::Result<()> {
+    pub fn export_stl_bytes(&self) -> std::io::Result<Vec<u8>> {
         if !self.has_mesh {
             return Err(std::io::Error::other("no mesh data"));
         }
@@ -554,14 +557,12 @@ impl Gerber3dDrawer {
         let num_triangles = u32::try_from(total_triangles)
             .map_err(|_| std::io::Error::other("triangle count exceeds binary STL u32 limit"))?;
 
-        let file = std::fs::File::create(filepath)?;
-        let mut w = std::io::BufWriter::new(file);
-
+        let mut buf = Vec::with_capacity(84 + (num_triangles as usize) * 50);
         let mut header = [0u8; 80];
         let label = b"gerber_viewer STL export";
         header[..label.len()].copy_from_slice(label);
-        w.write_all(&header)?;
-        w.write_all(&num_triangles.to_le_bytes())?;
+        buf.extend_from_slice(&header);
+        buf.extend_from_slice(&num_triangles.to_le_bytes());
 
         for t in 0..(num_triangles as usize) {
             let v0 = self.mesh_vertices[self.mesh_indices[t * 3] as usize];
@@ -585,10 +586,18 @@ impl Gerber3dDrawer {
             }
 
             for f in [nx, ny, nz, v0.x, v0.y, v0.z, v1.x, v1.y, v1.z, v2.x, v2.y, v2.z] {
-                w.write_all(&f.to_le_bytes())?;
+                buf.extend_from_slice(&f.to_le_bytes());
             }
-            w.write_all(&0u16.to_le_bytes())?;
+            buf.extend_from_slice(&0u16.to_le_bytes());
         }
+        Ok(buf)
+    }
+
+    pub fn export_stl(&self, filepath: &Path) -> std::io::Result<()> {
+        let bytes = self.export_stl_bytes()?;
+        let file = std::fs::File::create(filepath)?;
+        let mut w = std::io::BufWriter::new(file);
+        w.write_all(&bytes)?;
         w.flush()
     }
 }

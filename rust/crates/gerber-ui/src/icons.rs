@@ -1,8 +1,11 @@
+#[cfg(windows)]
 use std::path::Path;
 
 use craft_behavior::IconId;
 use craft_theme::InterfaceFont;
-use craft_ui::fonts::{FontRef, I18nScripts, SEMIBOLD, UiFonts};
+use craft_ui::fonts::{I18nScripts, UiFonts};
+#[cfg(not(target_arch = "wasm32"))]
+use craft_ui::fonts::{FontRef, SEMIBOLD};
 use craft_ui::primitives::IconSpec;
 use egui::{Context, FontData};
 
@@ -40,20 +43,25 @@ pub fn build_ui_fonts(locale: &str) -> UiFonts<'static> {
 /// 2. Locale-prioritized system fallbacks covering ALL CJK scripts (SC, JP, KR) so native
 ///    language names (`简体中文`, `日本語`, `한국어`) and CJK filenames always render in any UI locale.
 pub fn install_app_fonts(ctx: &Context, locale: &str) {
+    #[allow(unused_mut)]
     let mut stack = build_ui_fonts(locale).stack();
-    let prop = FontRef::proportional();
-    let semibold = FontRef::named(SEMIBOLD);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let prop = FontRef::proportional();
+        let semibold = FontRef::named(SEMIBOLD);
 
-    for (name, data) in load_cjk_fallbacks_for_locale(locale) {
-        let idx = stack.chain(&prop).len();
-        stack.insert(&prop, idx, &name, data.clone());
-        let sb_idx = stack.chain(&semibold).len();
-        stack.insert(&semibold, sb_idx, &name, data);
+        for (name, data) in load_cjk_fallbacks_for_locale(locale) {
+            let idx = stack.chain(&prop).len();
+            stack.insert(&prop, idx, &name, data.clone());
+            let sb_idx = stack.chain(&semibold).len();
+            stack.insert(&semibold, sb_idx, &name, data);
+        }
     }
 
     stack.install(ctx);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy)]
 enum CjkScript {
     Sc,
@@ -61,6 +69,7 @@ enum CjkScript {
     Kr,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl CjkScript {
     fn tag(self) -> &'static str {
         match self {
@@ -109,6 +118,12 @@ impl CjkScript {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+pub fn load_cjk_fallbacks_for_locale(_locale: &str) -> Vec<(String, FontData)> {
+    Vec::new()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn load_cjk_fallbacks_for_locale(locale: &str) -> Vec<(String, FontData)> {
     let order = if locale.starts_with("ja") {
         [CjkScript::Jp, CjkScript::Sc, CjkScript::Kr]
@@ -131,6 +146,7 @@ pub fn load_cjk_fallbacks_for_locale(locale: &str) -> Vec<(String, FontData)> {
     out
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn find_script_font(db: &fontdb::Database, script: CjkScript) -> Option<FontData> {
     for family in script.fontdb_families() {
         let query = fontdb::Query {

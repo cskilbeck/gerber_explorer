@@ -6,6 +6,8 @@ pub mod layer;
 pub mod settings;
 pub mod state;
 pub mod view3d;
+#[cfg(target_arch = "wasm32")]
+pub mod web_worker;
 
 pub use camera::{AspectCorrection, CameraState, correct_aspect_ratio};
 pub use jobs::{JobResult, JobRunner, WakeFn};

@@ -412,16 +412,14 @@ pub fn build_pcb_mesh_with_options(
     }
 }
 
-/// Exports the 3D PCB mesh to a self-contained glTF 2.0 binary (`.glb`) file with PBR materials
-/// for Top/Bottom soldermask, FR-4 edges, and metallic plated through-hole barrels.
-/// Returns the total triangle count written.
-pub fn export_glb(
-    path: &Path,
+/// Exports the 3D PCB mesh to an in-memory glTF 2.0 binary (`.glb`) buffer with PBR materials.
+/// Returns `(glb_bytes, total_triangles)`.
+pub fn export_glb_bytes(
     mesh: &PcbMeshData,
     soldermask_rgb: [f32; 3],
     finish_rgb: [f32; 3],
     substrate_rgb: [f32; 3],
-) -> std::io::Result<usize> {
+) -> std::io::Result<(Vec<u8>, usize)> {
     if mesh.vertices.is_empty() || mesh.indices.is_empty() {
         return Err(std::io::Error::other("no 3D board mesh to export"));
     }
@@ -588,24 +586,40 @@ pub fn export_glb(
     }
 
     let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
-    let file = std::fs::File::create(path)?;
-    let mut w = std::io::BufWriter::new(file);
+    let mut out = Vec::with_capacity(total_len);
 
     // GLB header: magic "glTF", version 2, total byte length
-    w.write_all(&0x4654_6C67u32.to_le_bytes())?;
-    w.write_all(&2u32.to_le_bytes())?;
-    w.write_all(&(total_len as u32).to_le_bytes())?;
+    out.extend_from_slice(&0x4654_6C67u32.to_le_bytes());
+    out.extend_from_slice(&2u32.to_le_bytes());
+    out.extend_from_slice(&(total_len as u32).to_le_bytes());
 
     // JSON chunk
-    w.write_all(&(json_bytes.len() as u32).to_le_bytes())?;
-    w.write_all(&0x4E4F_534Au32.to_le_bytes())?;
-    w.write_all(&json_bytes)?;
+    out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+    out.extend_from_slice(&json_bytes);
 
     // BIN chunk
-    w.write_all(&(bin.len() as u32).to_le_bytes())?;
-    w.write_all(&0x004E_4942u32.to_le_bytes())?;
-    w.write_all(&bin)?;
+    out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    out.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+    out.extend_from_slice(&bin);
 
+    Ok((out, total_tris))
+}
+
+/// Exports the 3D PCB mesh to a self-contained glTF 2.0 binary (`.glb`) file with PBR materials
+/// for Top/Bottom soldermask, FR-4 edges, and metallic plated through-hole barrels.
+/// Returns the total triangle count written.
+pub fn export_glb(
+    path: &Path,
+    mesh: &PcbMeshData,
+    soldermask_rgb: [f32; 3],
+    finish_rgb: [f32; 3],
+    substrate_rgb: [f32; 3],
+) -> std::io::Result<usize> {
+    let (bytes, total_tris) = export_glb_bytes(mesh, soldermask_rgb, finish_rgb, substrate_rgb)?;
+    let file = std::fs::File::create(path)?;
+    let mut w = std::io::BufWriter::new(file);
+    w.write_all(&bytes)?;
     w.flush()?;
     Ok(total_tris)
 }

@@ -172,9 +172,9 @@ fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {
 fn sample_side(is_bottom: bool, uv: vec2<f32>) -> vec4<f32> {
     let suv = vec2<f32>(uv.x, 1.0 - uv.y);
     if is_bottom {
-        return textureSample(bottom_map, map_sampler, suv);
+        return textureSampleLevel(bottom_map, map_sampler, suv, 0.0);
     }
-    return textureSample(top_map, map_sampler, suv);
+    return textureSampleLevel(top_map, map_sampler, suv, 0.0);
 }
 
 fn pcb_height(m: vec4<f32>) -> f32 {

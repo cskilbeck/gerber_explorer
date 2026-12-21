@@ -169,8 +169,8 @@ impl Default for Settings {
             flip_x: false,
             flip_y: false,
             window_maximized: false,
-            outline_width: 1.5,
-            outline_color: ColorSetting::new(1.0, 1.0, 1.0, 1.0),
+            outline_width: 2.5,
+            outline_color: ColorSetting::new(0.0, 0.0, 0.0, 1.0),
             background_color: ColorSetting::new(0.02, 0.03, 0.25, 1.0),
             window_width: 1600,
             window_height: 900,
@@ -231,7 +231,12 @@ impl Settings {
     /// Resilient per-field JSON loader compatible with C++ `settings.json`.
     pub fn load_from_path(path: &Path) -> Option<Self> {
         let content = std::fs::read_to_string(path).ok()?;
-        let val: Value = serde_json::from_str(&content).ok()?;
+        Self::load_from_json_str(&content)
+    }
+
+    /// Resilient per-field JSON parser usable on both native and Web (`localStorage` / file drop).
+    pub fn load_from_json_str(content: &str) -> Option<Self> {
+        let val: Value = serde_json::from_str(content).ok()?;
         let obj = val.as_object()?;
         let mut s = Self::default();
 
@@ -291,17 +296,37 @@ impl Settings {
         Some(s)
     }
 
+    pub fn to_json_string(&self) -> std::io::Result<String> {
+        serde_json::to_string_pretty(self).map_err(|e| std::io::Error::other(e.to_string()))
+    }
+
     pub fn save_to_path(&self, path: &Path) -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let json = serde_json::to_string_pretty(self)
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let json = self.to_json_string()?;
         std::fs::write(path, json)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn load_web_storage() -> Option<Self> {
+        let storage = web_sys::window()?.local_storage().ok()??;
+        let json = storage.get_item("gerber_viewer.settings.v1").ok()??;
+        Self::load_from_json_str(&json)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn save_web_storage(&self) {
+        if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten())
+            && let Ok(json) = self.to_json_string()
+        {
+            let _ = storage.set_item("gerber_viewer.settings.v1", &json);
+        }
     }
 }
 
 pub fn default_settings_path() -> PathBuf {
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some(dirs) = directories::ProjectDirs::from("com.chs", "", "gerber_viewer") {
         let dir = dirs.config_dir();
         let _ = std::fs::create_dir_all(dir);

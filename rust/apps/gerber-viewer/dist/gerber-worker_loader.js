@@ -1,0 +1,1 @@
+importScripts("./gerber-worker.js");wasm_bindgen({ module_or_path: "./gerber-worker_bg.wasm" });

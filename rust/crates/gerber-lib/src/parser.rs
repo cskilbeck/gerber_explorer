@@ -461,6 +461,13 @@ impl GerberFile {
         self.do_parse()
     }
 
+    pub fn parse_memory_named(&mut self, filename: &str, data: &[u8]) -> GerberResult {
+        self.reset();
+        self.reader.open_memory(data)?;
+        self.reader.filename = filename.to_owned();
+        self.do_parse()
+    }
+
     fn do_parse(&mut self) -> GerberResult {
         self.filename = self.reader.filename.clone();
         if self.detect_excellon() {
