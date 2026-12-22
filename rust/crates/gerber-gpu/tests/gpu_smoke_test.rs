@@ -201,6 +201,7 @@ fn headless_wgpu_all_shaders_msaa_and_outline_mask_validate() {
             let data = slice.get_mapped_range().unwrap();
             let mut green_pixels = 0usize;
             let mut blue_pixels = 0usize;
+            let mut aa_edge_pixels = 0usize;
             for py in 0..256 {
                 for px in 0..256 {
                     let off = (py * 256 + px) * 4;
@@ -210,6 +211,11 @@ fn headless_wgpu_all_shaders_msaa_and_outline_mask_validate() {
                     } else if b > g && g < 30 {
                         blue_pixels += 1;
                     }
+                    // Intermediate coverage between blue bg (g~8) and solid mask (g~130) confirms
+                    // per-sample MSAA anti-aliasing on analytic SDF edges!
+                    if (20..=115).contains(&g) {
+                        aa_edge_pixels += 1;
+                    }
                 }
             }
             // BGRA8 layout: corner (8, 8) is outside the board -> must be blue background, NOT green!
@@ -218,7 +224,7 @@ fn headless_wgpu_all_shaders_msaa_and_outline_mask_validate() {
             let center_off = (128 * 256 + 128) * 4;
             let (mb, mg, mr) = (data[center_off], data[center_off + 1], data[center_off + 2]);
             eprintln!(
-                "Outline mask readback: corner RGB=({cr},{cg},{cb}), center RGB=({mr},{mg},{mb}), green_pixels={green_pixels}, blue_pixels={blue_pixels}, mask_verts={:?}",
+                "Outline mask readback: corner RGB=({cr},{cg},{cb}), center RGB=({mr},{mg},{mb}), green_pixels={green_pixels}, blue_pixels={blue_pixels}, aa_edge_pixels={aa_edge_pixels}, mask_verts={:?}",
                 &profile_geom.mask.vertices[..profile_geom.mask.vertices.len().min(6)]
             );
             assert!(
@@ -228,6 +234,10 @@ fn headless_wgpu_all_shaders_msaa_and_outline_mask_validate() {
             assert!(
                 green_pixels > 5000,
                 "Inside board outline should have thousands of green soldermask pixels, got {green_pixels}"
+            );
+            assert!(
+                aa_edge_pixels > 100,
+                "Expected MSAA anti-aliased edge pixels on SDF primitives, got {aa_edge_pixels}"
             );
             drop(data);
             readback.unmap();

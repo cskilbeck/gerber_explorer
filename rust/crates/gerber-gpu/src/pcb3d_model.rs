@@ -257,10 +257,13 @@ impl Pcb3dModelGpuState {
         );
         // Tiny positive Reverse-Z depth bias so translucent soldermask cleanly wins coplanar
         // vertical wall ties against copper along shared drill-hole & board-edge contours.
+        // `depth_write = false` (standard for translucent alpha-blended passes) ensures the
+        // slope-scaled bias never writes into the depth buffer and clips the 15 µm silkscreen
+        // drawn on top of the soldermask at oblique viewing angles.
         let mask_blend = make(
             "pcb3d_model_mask_blend",
             Some(wgpu::BlendState::ALPHA_BLENDING),
-            true,
+            false,
             Some(wgpu::Face::Back),
             wgpu::DepthBiasState {
                 constant: 4,

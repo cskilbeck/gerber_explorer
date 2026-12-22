@@ -11,7 +11,7 @@ struct Uniforms {
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
-    @location(0) v_uv: vec2<f32>,
+    @location(0) @interpolate(perspective, sample) v_uv: vec2<f32>,
 };
 
 @vertex
