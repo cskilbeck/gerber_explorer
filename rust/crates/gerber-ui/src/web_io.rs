@@ -198,6 +198,24 @@ pub fn request_export_glb(state: &mut AppState) {
     }
 }
 
+/// Triggers 3D STEP AP214 export in 3D Model mode (native save dialog on desktop, browser download on web).
+pub fn request_export_step(state: &mut AppState) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if let Some(out_path) = rfd::FileDialog::new()
+            .add_filter("STEP AP214 CAD", &["step", "stp"])
+            .set_file_name("board.step")
+            .save_file()
+        {
+            state.dispatch(AppCommand::ExportStep { out_path });
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        state.dispatch(AppCommand::ExportStepDownload);
+    }
+}
+
 /// Triggers single-layer STL export (native save dialog on desktop, browser download on web).
 pub fn request_export_stl(state: &mut AppState, layer_id: u64, layer_name: &str) {
     #[cfg(not(target_arch = "wasm32"))]

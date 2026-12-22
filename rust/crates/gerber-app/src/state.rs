@@ -83,6 +83,8 @@ pub enum AppCommand {
     Set3dThickness(f32),
     ExportGlb { out_path: PathBuf },
     ExportGlbDownload,
+    ExportStep { out_path: PathBuf },
+    ExportStepDownload,
 }
 
 pub struct AppState {
@@ -436,6 +438,20 @@ impl AppState {
                     }
                     Err(e) => {
                         self.status_message = Some(format!("GLB export failed: {}", e));
+                    }
+                },
+                JobResult::StepExported { path, result } => match result {
+                    Ok(solids) => {
+                        self.status_message = Some(format!(
+                            "Exported 3D STEP ({} solids) to {}",
+                            solids,
+                            path.file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default()
+                        ));
+                    }
+                    Err(e) => {
+                        self.status_message = Some(format!("STEP export failed: {}", e));
                     }
                 },
                 JobResult::DownloadReady {
@@ -900,145 +916,63 @@ impl AppState {
             }
             AppCommand::ExportGlb { out_path } => {
                 if !self.layers.is_empty() {
+                    let input = self.build_pcb3d_model_input();
                     let (finish_rgb, _) = self.view3d.settings.finish.material();
-                    if self.view3d.settings.mode == View3dMode::Model {
-                        if self.view3d.model.substrate.vertices.is_empty()
-                            || self.view3d.model_dirty
-                        {
-                            let input = self.build_pcb3d_model_input();
-                            let model = gerber_3d::build_pcb_model(&input);
-                            self.view3d.model = std::sync::Arc::new(model);
-                            self.view3d.model_rev = self.view3d.model_rev.wrapping_add(1).max(1);
-                            self.view3d.model_dirty = false;
-                            self.view3d.model_building = false;
-                        }
-                        let (mut top_mask, mut bot_mask) = self.effective_3d_soldermask_colors();
-                        if self.view3d.settings.soldermask != SoldermaskPreset::FromLayer {
-                            top_mask[3] = 0.78;
-                            bot_mask[3] = 0.78;
-                        }
-                        self.jobs.spawn_export_model_glb(
-                            out_path,
-                            std::sync::Arc::clone(&self.view3d.model),
-                            top_mask,
-                            bot_mask,
-                            finish_rgb,
-                            self.view3d.settings.silkscreen_color,
-                            self.view3d.settings.substrate_color,
-                            self.view3d.settings.show_paste,
-                        );
-                    } else {
-                        // Build synchronously if mesh isn't ready yet, then write GLB on worker thread
-                        if self.view3d.mesh.vertices.is_empty() || self.view3d.mesh_dirty {
-                            let outline = self
-                                .outline_layer_id()
-                                .and_then(|id| self.layer_by_id(id))
-                                .map(|l| l.geom.as_ref());
-                            let drills: Vec<&gerber_geom::LayerGeometry> = self
-                                .layers
-                                .iter()
-                                .filter(|l| {
-                                    let lt = l.layer_type();
-                                    lt.is_band(LayerType::DRILL)
-                                        || lt.is_band(LayerType::DRILL_TOP)
-                                        || lt.is_band(LayerType::DRILL_BOTTOM)
-                                })
-                                .map(|l| l.geom.as_ref())
-                                .collect();
-                            let q = self.view3d.settings.curve_quality.to_tesselation_quality();
-                            let mesh = gerber_3d::build_pcb_mesh_with_options(
-                                outline,
-                                &drills,
-                                self.camera.board_extent,
-                                self.view3d.settings.thickness_mm,
-                                q.max_deviation_mm(),
-                                q.max_angle_deg(),
-                                None,
-                            );
-                            self.view3d.mesh = std::sync::Arc::new(mesh);
-                            self.view3d.mesh_rev = self.view3d.mesh_rev.wrapping_add(1).max(1);
-                            self.view3d.mesh_dirty = false;
-                        }
-                        let mask_rgb = self.effective_3d_soldermask_rgb();
-                        self.jobs.spawn_export_glb(
-                            out_path,
-                            std::sync::Arc::clone(&self.view3d.mesh),
-                            mask_rgb,
-                            finish_rgb,
-                            self.view3d.settings.substrate_color,
-                        );
+                    let (mut top_mask, mut bot_mask) = self.effective_3d_soldermask_colors();
+                    if self.view3d.settings.soldermask != SoldermaskPreset::FromLayer {
+                        top_mask[3] = 0.78;
+                        bot_mask[3] = 0.78;
                     }
+                    self.status_message = Some("Exporting 3D GLB...".to_owned());
+                    self.jobs.spawn_export_stackup_glb(
+                        out_path,
+                        input,
+                        top_mask,
+                        bot_mask,
+                        finish_rgb,
+                        self.view3d.settings.silkscreen_color,
+                        self.view3d.settings.substrate_color,
+                        self.view3d.settings.show_paste,
+                    );
                 }
             }
             AppCommand::ExportGlbDownload => {
                 if !self.layers.is_empty() {
+                    let input = self.build_pcb3d_model_input();
                     let (finish_rgb, _) = self.view3d.settings.finish.material();
-                    if self.view3d.settings.mode == View3dMode::Model {
-                        if self.view3d.model.substrate.vertices.is_empty()
-                            || self.view3d.model_dirty
-                        {
-                            let input = self.build_pcb3d_model_input();
-                            let model = gerber_3d::build_pcb_model(&input);
-                            self.view3d.model = std::sync::Arc::new(model);
-                            self.view3d.model_rev = self.view3d.model_rev.wrapping_add(1).max(1);
-                            self.view3d.model_dirty = false;
-                            self.view3d.model_building = false;
-                        }
-                        let (mut top_mask, mut bot_mask) = self.effective_3d_soldermask_colors();
-                        if self.view3d.settings.soldermask != SoldermaskPreset::FromLayer {
-                            top_mask[3] = 0.78;
-                            bot_mask[3] = 0.78;
-                        }
-                        self.jobs.spawn_export_model_glb_download(
-                            "board.glb".to_owned(),
-                            std::sync::Arc::clone(&self.view3d.model),
-                            top_mask,
-                            bot_mask,
-                            finish_rgb,
-                            self.view3d.settings.silkscreen_color,
-                            self.view3d.settings.substrate_color,
-                            self.view3d.settings.show_paste,
-                        );
-                    } else {
-                        if self.view3d.mesh.vertices.is_empty() || self.view3d.mesh_dirty {
-                            let outline = self
-                                .outline_layer_id()
-                                .and_then(|id| self.layer_by_id(id))
-                                .map(|l| l.geom.as_ref());
-                            let drills: Vec<&gerber_geom::LayerGeometry> = self
-                                .layers
-                                .iter()
-                                .filter(|l| {
-                                    let lt = l.layer_type();
-                                    lt.is_band(LayerType::DRILL)
-                                        || lt.is_band(LayerType::DRILL_TOP)
-                                        || lt.is_band(LayerType::DRILL_BOTTOM)
-                                })
-                                .map(|l| l.geom.as_ref())
-                                .collect();
-                            let q = self.view3d.settings.curve_quality.to_tesselation_quality();
-                            let mesh = gerber_3d::build_pcb_mesh_with_options(
-                                outline,
-                                &drills,
-                                self.camera.board_extent,
-                                self.view3d.settings.thickness_mm,
-                                q.max_deviation_mm(),
-                                q.max_angle_deg(),
-                                None,
-                            );
-                            self.view3d.mesh = std::sync::Arc::new(mesh);
-                            self.view3d.mesh_rev = self.view3d.mesh_rev.wrapping_add(1).max(1);
-                            self.view3d.mesh_dirty = false;
-                        }
-                        let mask_rgb = self.effective_3d_soldermask_rgb();
-                        self.jobs.spawn_export_glb_download(
-                            "board.glb".to_owned(),
-                            std::sync::Arc::clone(&self.view3d.mesh),
-                            mask_rgb,
-                            finish_rgb,
-                            self.view3d.settings.substrate_color,
-                        );
+                    let (mut top_mask, mut bot_mask) = self.effective_3d_soldermask_colors();
+                    if self.view3d.settings.soldermask != SoldermaskPreset::FromLayer {
+                        top_mask[3] = 0.78;
+                        bot_mask[3] = 0.78;
                     }
+                    self.status_message = Some("Exporting 3D GLB...".to_owned());
+                    self.jobs.spawn_export_stackup_glb_download(
+                        "board.glb".to_owned(),
+                        input,
+                        top_mask,
+                        bot_mask,
+                        finish_rgb,
+                        self.view3d.settings.silkscreen_color,
+                        self.view3d.settings.substrate_color,
+                        self.view3d.settings.show_paste,
+                    );
+                }
+            }
+            AppCommand::ExportStep { out_path } => {
+                if !self.layers.is_empty() && self.view3d.settings.mode == View3dMode::Model {
+                    let input = self.build_pcb3d_model_input_for(true);
+                    let colors = self.step_export_colors();
+                    self.status_message = Some("Exporting 3D STEP...".to_owned());
+                    self.jobs.spawn_export_model_step(out_path, input, colors);
+                }
+            }
+            AppCommand::ExportStepDownload => {
+                if !self.layers.is_empty() && self.view3d.settings.mode == View3dMode::Model {
+                    let input = self.build_pcb3d_model_input_for(true);
+                    let colors = self.step_export_colors();
+                    self.status_message = Some("Exporting 3D STEP...".to_owned());
+                    self.jobs
+                        .spawn_export_model_step_download("board.step".to_owned(), input, colors);
                 }
             }
         }
@@ -1074,7 +1008,27 @@ impl AppState {
         }
     }
 
+    fn step_export_colors(&self) -> gerber_3d::StepExportColors {
+        let (top_mask, bot_mask) = self.effective_3d_soldermask_colors();
+        let (finish_rgb, _) = self.view3d.settings.finish.material();
+        gerber_3d::StepExportColors {
+            substrate_rgb: self.view3d.settings.substrate_color,
+            top_mask_rgb: [top_mask[0], top_mask[1], top_mask[2]],
+            bottom_mask_rgb: [bot_mask[0], bot_mask[1], bot_mask[2]],
+            finish_rgb,
+            silk_rgb: self.view3d.settings.silkscreen_color,
+        }
+    }
+
     fn build_pcb3d_model_input(&self) -> PcbModelInput {
+        self.build_pcb3d_model_input_for(false)
+    }
+
+    /// Collects classified physical PCB stackup layers into a `PcbModelInput`.
+    /// When `include_hidden` is true (used for STEP export), all classified layers are included
+    /// regardless of current visibility, while unclassified (`LayerType::UNKNOWN`) and non-PCB
+    /// layers remain excluded.
+    fn build_pcb3d_model_input_for(&self, include_hidden: bool) -> PcbModelInput {
         let outline_geom = self
             .outline_layer_id()
             .and_then(|id| self.layer_by_id(id))
@@ -1099,7 +1053,7 @@ impl AppState {
                 drill_geoms.push(std::sync::Arc::clone(&layer.geom));
                 continue;
             }
-            if !layer.visible {
+            if !include_hidden && !layer.visible {
                 continue;
             }
             let f = std::sync::Arc::clone(&layer.file);

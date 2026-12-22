@@ -133,3 +133,58 @@ fn app_state_commands_and_loading_real_gerber() {
         assert!(state.layers.is_empty());
         assert_eq!(state.removed_gpu_layers.len(), 1);
 }
+
+#[test]
+fn step_export_includes_hidden_classified_layers_and_excludes_unclassified() {
+    let base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../gerber_test_files");
+    let mut state = AppState::new_empty();
+    let files = vec![
+        ("wch554g_Profile.gbr".to_owned(), std::fs::read(base.join("wch554g_Profile.gbr")).unwrap()),
+        ("wch554g_Copper_Signal_Bot.gbr".to_owned(), std::fs::read(base.join("wch554g_Copper_Signal_Bot.gbr")).unwrap()),
+        ("wch554g_Soldermask_Bot.gbr".to_owned(), std::fs::read(base.join("wch554g_Soldermask_Bot.gbr")).unwrap()),
+        // Unclassified layer that must be excluded from STEP export
+        ("unclassified_notes.gbr".to_owned(), b"%FSLAX26Y26*%\n%MOMM*%\n%ADD10C,2.0*%\nD10*\nX5000000Y5000000D03*\nM02*\n".to_vec()),
+    ];
+    state.dispatch(AppCommand::OpenMemoryFiles(files));
+    let start = std::time::Instant::now();
+    while state.layers.len() < 4 && start.elapsed().as_secs() < 5 {
+        state.poll_jobs();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(state.layers.len(), 4);
+
+    // Hide EVERY layer so we prove STEP export ignores visibility
+    for l in &mut state.layers {
+        l.visible = false;
+    }
+
+    state.dispatch(AppCommand::Set3dView(true));
+    state.dispatch(AppCommand::Set3dMode(View3dMode::Model));
+    let out_path = std::env::temp_dir().join("gerber_viewer_test_all_classified.step");
+    let _ = std::fs::remove_file(&out_path);
+    state.dispatch(AppCommand::ExportStep {
+        out_path: out_path.clone(),
+    });
+
+    let start = std::time::Instant::now();
+    while !out_path.exists() && start.elapsed().as_secs() < 10 {
+        state.poll_jobs();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // Wait until status finishes updating
+    while state.jobs.active_jobs() > 0 && start.elapsed().as_secs() < 10 {
+        state.poll_jobs();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    state.poll_jobs();
+
+    let text = std::fs::read_to_string(&out_path).expect("read exported STEP");
+    assert!(text.starts_with("ISO-10303-21;"));
+    assert!(text.contains("'FR4_Core'"), "STEP must contain FR4_Core even when hidden");
+    assert!(text.contains("'Bottom_Soldermask'"), "STEP must contain Bottom_Soldermask even when hidden");
+    assert!(text.contains("'Bottom_Copper'") || text.contains("'Bottom_Pads'"), "STEP must contain bottom copper/pads even when hidden");
+    assert!(!text.contains("'Top_Copper'"), "unclassified layer must NOT leak into Top_Copper");
+    assert!(!text.contains("'Top_Silkscreen'"), "unclassified layer must NOT leak into Top_Silkscreen");
+    let _ = std::fs::remove_file(&out_path);
+}

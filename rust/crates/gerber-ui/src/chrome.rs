@@ -27,8 +27,8 @@ use crate::icons::{
     ICON_SETTINGS, ICON_WIREFRAME, svg_icon,
 };
 use crate::web_io::{
-    request_export_glb, request_load_settings, request_open_gerber_files, request_save_settings,
-    sample_pcb_files,
+    request_export_glb, request_export_step, request_load_settings, request_open_gerber_files,
+    request_save_settings, sample_pcb_files,
 };
 
 /// Integrated PhotoCraft-style dark title bar containing the menu bar on the left,
@@ -66,11 +66,13 @@ pub fn menu_bar_ui(ui: &mut Ui, state: &mut AppState, i18n: &I18n, supported_msa
     let mut want_save_settings = false;
     let mut want_load_settings = false;
     let mut want_export_glb = false;
+    let mut want_export_step = false;
     let mut want_close_all_confirm = false;
     #[cfg(not(target_arch = "wasm32"))]
     let mut want_exit = false;
 
     let has_layers = !state.layers.is_empty();
+    let is_3d_model = state.view3d.enabled && state.view3d.settings.mode == View3dMode::Model;
     let board_view = state.settings.board_view_enum();
     let units = state.settings.units_enum();
     let theme = ThemePreference::from_i32(state.settings.theme);
@@ -120,6 +122,13 @@ pub fn menu_bar_ui(ui: &mut Ui, state: &mut AppState, i18n: &I18n, supported_msa
                 .ran
             {
                 want_export_glb = true;
+            }
+            if MenuItem::new("Export 3D Model (STEP)...")
+                .enabled(has_layers && is_3d_model)
+                .show(ui)
+                .ran
+            {
+                want_export_step = true;
             }
             Divider::horizontal().show(ui);
             if MenuItem::new(i18n.tr_owned("menu.file.close_all"))
@@ -398,6 +407,9 @@ pub fn menu_bar_ui(ui: &mut Ui, state: &mut AppState, i18n: &I18n, supported_msa
     if want_export_glb {
         request_export_glb(state);
     }
+    if want_export_step {
+        request_export_step(state);
+    }
     #[cfg(not(target_arch = "wasm32"))]
     if want_exit {
         ui.ctx().send_viewport_cmd(ViewportCommand::Close);
@@ -409,6 +421,7 @@ pub fn toolbar_ui(ui: &mut Ui, state: &mut AppState, i18n: &I18n) {
     let mut pending_cmds: Vec<AppCommand> = Vec::new();
     let mut want_open_files = false;
     let mut want_export_glb = false;
+    let mut want_export_step = false;
     let mut want_close_all_confirm = false;
 
     let has_layers = !state.layers.is_empty();
@@ -602,6 +615,17 @@ pub fn toolbar_ui(ui: &mut Ui, state: &mut AppState, i18n: &I18n) {
                 {
                     want_export_glb = true;
                 }
+                if view_3d_mode == View3dMode::Model
+                    && Button::new("STEP")
+                        .variant(Variant::GHOST)
+                        .icon(svg_icon(ICON_EXPORT))
+                        .enabled(has_layers)
+                        .tooltip("Export all classified layers to STEP AP214 (.step)")
+                        .show(ui)
+                        .clicked()
+                {
+                    want_export_step = true;
+                }
             } else {
                 let prev_fx = flip_x;
                 ToggleButton::new(i18n.tr_owned("toolbar.flip_x"), Bind::bound(&mut flip_x))
@@ -681,6 +705,9 @@ pub fn toolbar_ui(ui: &mut Ui, state: &mut AppState, i18n: &I18n) {
     }
     if want_export_glb {
         request_export_glb(state);
+    }
+    if want_export_step {
+        request_export_step(state);
     }
 }
 

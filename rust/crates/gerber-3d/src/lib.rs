@@ -2,6 +2,7 @@
 
 pub mod pcb_mesh;
 pub mod pcb_model;
+pub mod step;
 pub mod wire;
 pub use pcb_mesh::{
     PCB_KIND_BOTTOM, PCB_KIND_EDGE, PCB_KIND_PLATED_HOLE, PCB_KIND_TOP, PCB_KIND_UNPLATED_HOLE,
@@ -10,7 +11,12 @@ pub use pcb_mesh::{
 };
 pub use pcb_model::{
     COPPER_THICKNESS_MM, MASK_HEIGHT_MM, ModelMeshBucket, PASTE_THICKNESS_MM, PcbModelData,
-    PcbModelInput, SILK_THICKNESS_MM, build_pcb_model, export_model_glb, export_model_glb_bytes,
+    PcbModelInput, PcbStackupShapes, SILK_THICKNESS_MM, build_pcb_model, export_model_glb,
+    export_model_glb_bytes, export_stackup_glb, export_stackup_glb_bytes,
+    resolve_pcb_stackup_shapes,
+};
+pub use step::{
+    StepExportColors, export_model_step, export_model_step_bytes, export_stackup_step_bytes,
 };
 pub use wire::{decode_pcb_mesh, decode_pcb_model, encode_pcb_mesh, encode_pcb_model};
 

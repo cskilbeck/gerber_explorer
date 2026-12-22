@@ -3,9 +3,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 use gerber_3d::{
-    Gerber3dDrawer, PcbMeshData, PcbModelData, PcbModelInput, TesselationQuality,
+    Gerber3dDrawer, PcbMeshData, PcbModelData, PcbModelInput, StepExportColors, TesselationQuality,
     build_pcb_mesh_with_options, build_pcb_model, export_glb, export_glb_bytes, export_model_glb,
-    export_model_glb_bytes,
+    export_model_glb_bytes, export_model_step, export_model_step_bytes, export_stackup_glb,
+    export_stackup_glb_bytes,
 };
 use gerber_geom::LayerGeometry;
 use gerber_lib::{GerberFile, GerberPolarity, LayerType, Rect};
@@ -36,6 +37,10 @@ pub enum JobResult {
         roi_rect: Rect,
     },
     GlbExported {
+        path: PathBuf,
+        result: Result<usize, String>,
+    },
+    StepExported {
         path: PathBuf,
         result: Result<usize, String>,
     },
@@ -696,6 +701,165 @@ impl JobRunner {
                 let _ = tx.send(JobResult::DownloadReady {
                     filename,
                     mime: "model/gltf-binary",
+                    bytes,
+                    summary,
+                });
+            }
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_export_stackup_glb(
+        &self,
+        out_path: PathBuf,
+        input: PcbModelInput,
+        top_mask_rgba: [f32; 4],
+        bot_mask_rgba: [f32; 4],
+        finish_rgb: [f32; 3],
+        silk_rgb: [f32; 3],
+        substrate_rgb: [f32; 3],
+        show_paste: bool,
+    ) {
+        let tx = self.tx.clone();
+        let active_jobs = self.active_jobs.clone();
+        let wake = self.current_wake();
+        active_jobs.fetch_add(1, Ordering::AcqRel);
+
+        spawn_task(move || {
+            struct Guard(Arc<AtomicUsize>, Option<WakeFn>);
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::Release);
+                    if let Some(w) = &self.1 {
+                        w();
+                    }
+                }
+            }
+            let _guard = Guard(active_jobs, wake);
+            let res = export_stackup_glb(
+                &out_path,
+                &input,
+                top_mask_rgba,
+                bot_mask_rgba,
+                finish_rgb,
+                silk_rgb,
+                substrate_rgb,
+                show_paste,
+            )
+            .map_err(|e| format!("GLB write failed: {e}"));
+            let _ = tx.send(JobResult::GlbExported {
+                path: out_path,
+                result: res,
+            });
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_export_stackup_glb_download(
+        &self,
+        filename: String,
+        input: PcbModelInput,
+        top_mask_rgba: [f32; 4],
+        bot_mask_rgba: [f32; 4],
+        finish_rgb: [f32; 3],
+        silk_rgb: [f32; 3],
+        substrate_rgb: [f32; 3],
+        show_paste: bool,
+    ) {
+        let tx = self.tx.clone();
+        let active_jobs = self.active_jobs.clone();
+        let wake = self.current_wake();
+        active_jobs.fetch_add(1, Ordering::AcqRel);
+
+        spawn_task(move || {
+            struct Guard(Arc<AtomicUsize>, Option<WakeFn>);
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::Release);
+                    if let Some(w) = &self.1 {
+                        w();
+                    }
+                }
+            }
+            let _guard = Guard(active_jobs, wake);
+            if let Ok((bytes, tris)) = export_stackup_glb_bytes(
+                &input,
+                top_mask_rgba,
+                bot_mask_rgba,
+                finish_rgb,
+                silk_rgb,
+                substrate_rgb,
+                show_paste,
+            ) {
+                let summary = format!("Exported 3D board ({tris} triangles) to {filename}");
+                let _ = tx.send(JobResult::DownloadReady {
+                    filename,
+                    mime: "model/gltf-binary",
+                    bytes,
+                    summary,
+                });
+            }
+        });
+    }
+
+    pub fn spawn_export_model_step(
+        &self,
+        out_path: PathBuf,
+        input: PcbModelInput,
+        colors: StepExportColors,
+    ) {
+        let tx = self.tx.clone();
+        let active_jobs = self.active_jobs.clone();
+        let wake = self.current_wake();
+        active_jobs.fetch_add(1, Ordering::AcqRel);
+
+        spawn_task(move || {
+            struct Guard(Arc<AtomicUsize>, Option<WakeFn>);
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::Release);
+                    if let Some(w) = &self.1 {
+                        w();
+                    }
+                }
+            }
+            let _guard = Guard(active_jobs, wake);
+            let res = export_model_step(&out_path, &input, colors)
+                .map_err(|e| format!("STEP write failed: {e}"));
+            let _ = tx.send(JobResult::StepExported {
+                path: out_path,
+                result: res,
+            });
+        });
+    }
+
+    pub fn spawn_export_model_step_download(
+        &self,
+        filename: String,
+        input: PcbModelInput,
+        colors: StepExportColors,
+    ) {
+        let tx = self.tx.clone();
+        let active_jobs = self.active_jobs.clone();
+        let wake = self.current_wake();
+        active_jobs.fetch_add(1, Ordering::AcqRel);
+
+        spawn_task(move || {
+            struct Guard(Arc<AtomicUsize>, Option<WakeFn>);
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::Release);
+                    if let Some(w) = &self.1 {
+                        w();
+                    }
+                }
+            }
+            let _guard = Guard(active_jobs, wake);
+            if let Ok((bytes, solids)) = export_model_step_bytes(&input, colors) {
+                let summary = format!("Exported 3D STEP ({solids} solids) to {filename}");
+                let _ = tx.send(JobResult::DownloadReady {
+                    filename,
+                    mime: "application/step",
                     bytes,
                     summary,
                 });

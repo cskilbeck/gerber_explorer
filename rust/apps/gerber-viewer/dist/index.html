@@ -6,14 +6,14 @@
   <title>Gerber Viewer (WebGPU)</title>
   
 <script type="module">
-import init, * as bindings from './gerber-viewer-aa0238587ca89f98.js';
+import init, * as bindings from './gerber-viewer-71c82591afff9490.js';
 
 window.wasmBindings = bindings;
 
 let wasm;
 try {
 
-    wasm = await init({ module_or_path: './gerber-viewer-ef055df407333e6a_bg.wasm' });
+    wasm = await init({ module_or_path: './gerber-viewer-f5bf2ced88bd7de9_bg.wasm' });
 } catch (error) {
     dispatchEvent(new CustomEvent("TrunkApplicationStartupFailed", {detail: {error}}));
     throw error;
@@ -77,7 +77,7 @@ dispatchEvent(new CustomEvent("TrunkApplicationStarted", {detail: {wasm}}));
       padding: 0 16px;
     }
   </style>
-<link rel="modulepreload" href="./gerber-viewer-aa0238587ca89f98.js" crossorigin="anonymous" integrity="sha384-fHKvgVpAqQLX0l0RXEyMOUifMQIndd6RWbj30KXnhrewQfQ2UQjNg4NbYHcX+MwH"><link rel="modulepreload" href="./snippets/eframe-d31a8450ea12dfc1/inline0.js" crossorigin="anonymous" integrity="sha384-uPZQ72BwgZ4v7Km6+UIFbkDDlt7ShGEsAVEHVN/+wZSGFhItJZB83iKMFQXauTSs"><link rel="preload" href="./gerber-viewer-ef055df407333e6a_bg.wasm" crossorigin="anonymous" integrity="sha384-OO9QW1Y30CdL9IMNEC70nEOLcwe7KEzWKJIzarfj4gfjCiJS0ITD8iJWoDlIRpg7" as="fetch" type="application/wasm"></head>
+<link rel="modulepreload" href="./gerber-viewer-71c82591afff9490.js" crossorigin="anonymous" integrity="sha384-vv4ubPckOOlwk3FeUCTURndvl7DeesYDZV/sjjQE8eWWsL8XjSQSEF2vY6Xl03hD"><link rel="modulepreload" href="./snippets/eframe-d31a8450ea12dfc1/inline0.js" crossorigin="anonymous" integrity="sha384-uPZQ72BwgZ4v7Km6+UIFbkDDlt7ShGEsAVEHVN/+wZSGFhItJZB83iKMFQXauTSs"><link rel="preload" href="./gerber-viewer-f5bf2ced88bd7de9_bg.wasm" crossorigin="anonymous" integrity="sha384-DJHxPhMvcGLYwkAL+SxURoG3i3ZSCoZha1iu82Ms203LUYD8IkrILq7amCH6LSrW" as="fetch" type="application/wasm"></head>
 <body>
   <div id="loading_overlay">
     <div class="spinner" id="loading_spinner"></div>

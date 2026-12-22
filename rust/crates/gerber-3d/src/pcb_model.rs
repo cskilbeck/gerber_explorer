@@ -48,7 +48,31 @@ pub const MASK_HEIGHT_MM: f32 = 0.055;
 pub const SILK_THICKNESS_MM: f32 = 0.015;
 pub const PASTE_THICKNESS_MM: f32 = 0.080;
 
-type Shapes2d = Vec<Vec<Vec<[f64; 2]>>>;
+pub type Shapes2d = Vec<Vec<Vec<[f64; 2]>>>;
+
+/// Boolean-resolved 2D polygon-with-holes contours for every classified PCB stackup layer.
+/// Shared by both the triangle-mesh 3D Model builder (`build_pcb_model`) and the exact
+/// ISO 10303-21 STEP AP214 B-Rep exporter (`export_model_step_bytes`).
+#[derive(Clone, Debug, Default)]
+pub struct PcbStackupShapes {
+    pub board_rect: Rect,
+    pub thickness_mm: f32,
+    pub substrate: Shapes2d,
+    /// Exact circular drill holes `[cx, cy, radius]` in board coordinates (used to emit true
+    /// analytic STEP `CYLINDRICAL_SURFACE` + `CIRCLE` geometry instead of faceted polygons).
+    pub circular_drills: Vec<[f64; 3]>,
+    pub top_copper: Shapes2d,
+    pub top_pads: Shapes2d,
+    pub top_mask: Shapes2d,
+    pub top_silk: Shapes2d,
+    pub top_paste: Shapes2d,
+    pub bottom_copper: Shapes2d,
+    pub bottom_pads: Shapes2d,
+    pub bottom_mask: Shapes2d,
+    pub bottom_silk: Shapes2d,
+    pub bottom_paste: Shapes2d,
+    pub inner_copper: Vec<Shapes2d>,
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct ModelMeshBucket {
@@ -385,19 +409,14 @@ fn extrude_shapes_to_bucket(
     ModelMeshBucket { vertices, indices }
 }
 
-/// Builds the complete Altium-style physical 3D PCB stackup in parallel across CPU cores.
-pub fn build_pcb_model(input: &PcbModelInput) -> PcbModelData {
+/// Resolves exact boolean-clipped 2D contours (`Shapes2d`) for every classified PCB stackup layer.
+pub fn resolve_pcb_stackup_shapes(input: &PcbModelInput) -> PcbStackupShapes {
     let thickness = input.thickness_mm.clamp(0.1, 10.0);
-    let half_z = thickness * 0.5;
     let (dev_mm, max_angle_deg) = input
         .custom_limits
         .unwrap_or((input.quality.max_deviation_mm(), input.quality.max_angle_deg()));
-
-    // Pad geometry clip_poly slightly beyond the exact shader ROI so patch triangles cleanly span
-    // across the ROI boundary with zero floating-point seam, and expand past board edges so real
-    // outer FR-4 walls are never suppressed as cut edges.
-    let raw_roi = input.clip_rect.map(|r| r.normalize());
-    let poly_clip = raw_roi.map(|r| {
+    let poly_clip = input.clip_rect.map(|r| {
+        let r = r.normalize();
         const OVERLAP: f64 = 0.25;
         Rect::new(
             r.min_pos.x - OVERLAP,
@@ -406,40 +425,6 @@ pub fn build_pcb_model(input: &PcbModelInput) -> PcbModelData {
             r.max_pos.y + OVERLAP,
         )
     });
-
-    // 1. Build substrate mesh + extract exact board_poly (outline minus drills) for clipping every layer
-    let drill_refs: Vec<&LayerGeometry> = input.drill_geoms.iter().map(|g| g.as_ref()).collect();
-    let substrate = build_pcb_mesh_with_options(
-        input.outline_geom.as_deref(),
-        &drill_refs,
-        input.fallback_extent,
-        thickness,
-        dev_mm,
-        max_angle_deg,
-        poly_clip,
-    );
-    let board_rect = substrate.board_rect;
-    let drill_count = substrate.drill_count;
-    let roi_centered = raw_roi.map(|r| {
-        let cx = board_rect.center().x;
-        let cy = board_rect.center().y;
-        [
-            (r.min_pos.x - cx) as f32,
-            (r.min_pos.y - cy) as f32,
-            (r.max_pos.x - cx) as f32,
-            (r.max_pos.y - cy) as f32,
-        ]
-    });
-    if substrate.vertices.is_empty() {
-        return PcbModelData {
-            board_rect,
-            thickness_mm: thickness,
-            drill_count,
-            roi_centered,
-            substrate,
-            ..Default::default()
-        };
-    }
 
     let mut board_outers: Vec<Vec<[f64; 2]>> = input
         .outline_geom
@@ -454,17 +439,41 @@ pub fn build_pcb_model(input: &PcbModelInput) -> PcbModelData {
             )
         })
         .unwrap_or_default();
-    if board_outers.is_empty() {
-        let r = board_rect.normalize();
-        board_outers.push(vec![
+
+    let mut board_rect = Rect::INVERTED_SENTINEL;
+    for c in &board_outers {
+        for &[x, y] in c {
+            board_rect.min_pos.x = board_rect.min_pos.x.min(x);
+            board_rect.min_pos.y = board_rect.min_pos.y.min(y);
+            board_rect.max_pos.x = board_rect.max_pos.x.max(x);
+            board_rect.max_pos.y = board_rect.max_pos.y.max(y);
+        }
+    }
+    if board_outers.is_empty() || !board_rect.is_normalized() {
+        let r = input.fallback_extent.normalize();
+        if r.width() <= 1e-4 || r.height() <= 1e-4 {
+            return PcbStackupShapes {
+                thickness_mm: thickness,
+                ..Default::default()
+            };
+        }
+        board_rect = r;
+        board_outers = vec![vec![
             [r.min_pos.x, r.min_pos.y],
             [r.max_pos.x, r.min_pos.y],
             [r.max_pos.x, r.max_pos.y],
             [r.min_pos.x, r.max_pos.y],
-        ]);
+        ]];
     }
+
     let mut drill_contours: Vec<Vec<[f64; 2]>> = Vec::new();
-    for dg in &drill_refs {
+    let mut circular_drills: Vec<[f64; 3]> = Vec::new();
+    for dg in &input.drill_geoms {
+        for p in &dg.sdf_primitives {
+            if p.prim_type == 0 && p.is_clear == 0 && p.param0 > 1e-4 {
+                circular_drills.push([p.p0[0] as f64, p.p0[1] as f64, p.param0 as f64]);
+            }
+        }
         drill_contours.extend(collect_solid_contours_ex(
             &dg.sdf_primitives,
             &dg.pick_contours,
@@ -474,6 +483,7 @@ pub fn build_pcb_model(input: &PcbModelInput) -> PcbModelData {
             poly_clip,
         ));
     }
+
     let clipped_outers: Shapes2d = if let Some(roi) = poly_clip {
         let clip_poly = vec![vec![
             [roi.min_pos.x, roi.min_pos.y],
@@ -492,7 +502,7 @@ pub fn build_pcb_model(input: &PcbModelInput) -> PcbModelData {
         clipped_outers.overlay_as::<i64>(&drill_contours, OverlayRule::Difference, FillRule::NonZero)
     };
 
-    // 2. Resolve all Gerber layer groups in parallel using rayon on native (sequential on wasm32)
+    // Resolve all Gerber layer groups in parallel on native (sequential on wasm32)
     let (
         (top_cu_raw, top_mask_open, top_silk_raw, top_paste_raw),
         (bot_cu_raw, bot_mask_open, bot_silk_raw, bot_paste_raw),
@@ -564,30 +574,17 @@ pub fn build_pcb_model(input: &PcbModelInput) -> PcbModelData {
     let has_top_mask_layer = !input.top_mask.is_empty();
     let has_bot_mask_layer = !input.bottom_mask.is_empty();
 
-    // Helper to clip & extrude one side (Top or Bottom) cleanly
-    let build_side = |is_top: bool,
-                      cu_raw: Shapes2d,
-                      mask_open: Shapes2d,
-                      has_mask: bool,
-                      silk_raw: Shapes2d,
-                      paste_raw: Shapes2d|
-     -> (
-        ModelMeshBucket,
-        ModelMeshBucket,
-        ModelMeshBucket,
-        ModelMeshBucket,
-        ModelMeshBucket,
-    ) {
-        let kind = if is_top { PCB_KIND_TOP } else { PCB_KIND_BOTTOM };
-
-        // Clip copper to board_poly (subtracts all drills + clips to outline)
+    let resolve_side = |cu_raw: Shapes2d,
+                        mask_open: Shapes2d,
+                        has_mask: bool,
+                        silk_raw: Shapes2d,
+                        paste_raw: Shapes2d|
+     -> (Shapes2d, Shapes2d, Shapes2d, Shapes2d, Shapes2d) {
         let cu_clipped: Shapes2d = if cu_raw.is_empty() {
             Vec::new()
         } else {
             cu_raw.overlay_as::<i64>(&board_poly, OverlayRule::Intersect, FillRule::NonZero)
         };
-
-        // Split copper into exposed metallic pads vs covered bare copper under soldermask
         let (pads_shapes, covered_cu_shapes) = if !has_mask {
             (cu_clipped, Vec::new())
         } else if mask_open.is_empty() {
@@ -605,8 +602,6 @@ pub fn build_pcb_model(input: &PcbModelInput) -> PcbModelData {
             );
             (pads, covered)
         };
-
-        // Soldermask sheet = board_poly minus mask openings (creating crisp 3D window walls around pads!)
         let mask_shapes: Shapes2d = if !has_mask {
             Vec::new()
         } else if mask_open.is_empty() {
@@ -614,8 +609,6 @@ pub fn build_pcb_model(input: &PcbModelInput) -> PcbModelData {
         } else {
             board_poly.overlay_as::<i64>(&mask_open, OverlayRule::Difference, FillRule::NonZero)
         };
-
-        // Silkscreen clipped to board and away from soldermask openings
         let silk_shapes: Shapes2d = if silk_raw.is_empty() {
             Vec::new()
         } else {
@@ -627,14 +620,169 @@ pub fn build_pcb_model(input: &PcbModelInput) -> PcbModelData {
                 on_board
             }
         };
-
-        // Paste bricks clipped to board
         let paste_shapes: Shapes2d = if paste_raw.is_empty() {
             Vec::new()
         } else {
             paste_raw.overlay_as::<i64>(&board_poly, OverlayRule::Intersect, FillRule::NonZero)
         };
+        (
+            covered_cu_shapes,
+            pads_shapes,
+            mask_shapes,
+            silk_shapes,
+            paste_shapes,
+        )
+    };
 
+    let (
+        ((top_copper, top_pads, top_mask, top_silk, top_paste),
+         (bottom_copper, bottom_pads, bottom_mask, bottom_silk, bottom_paste)),
+        inner_copper,
+    ) = join_pair(
+        || {
+            join_pair(
+                || {
+                    resolve_side(
+                        top_cu_raw,
+                        top_mask_open,
+                        has_top_mask_layer,
+                        top_silk_raw,
+                        top_paste_raw,
+                    )
+                },
+                || {
+                    resolve_side(
+                        bot_cu_raw,
+                        bot_mask_open,
+                        has_bot_mask_layer,
+                        bot_silk_raw,
+                        bot_paste_raw,
+                    )
+                },
+            )
+        },
+        || {
+            let resolve_inner = |f: &Arc<GerberFile>| {
+                let mut drawer = Gerber3dDrawer::with_limits(dev_mm, max_angle_deg, poly_clip);
+                drawer.set_gerber(f);
+                if drawer.resolved_shapes.is_empty() {
+                    Vec::new()
+                } else {
+                    drawer.resolved_shapes.overlay_as::<i64>(
+                        &board_poly,
+                        OverlayRule::Intersect,
+                        FillRule::NonZero,
+                    )
+                }
+            };
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                input
+                    .inner_copper
+                    .par_iter()
+                    .take(6)
+                    .map(resolve_inner)
+                    .collect::<Vec<_>>()
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                input
+                    .inner_copper
+                    .iter()
+                    .take(6)
+                    .map(resolve_inner)
+                    .collect::<Vec<_>>()
+            }
+        },
+    );
+
+    PcbStackupShapes {
+        board_rect,
+        thickness_mm: thickness,
+        substrate: board_poly,
+        circular_drills,
+        top_copper,
+        top_pads,
+        top_mask,
+        top_silk,
+        top_paste,
+        bottom_copper,
+        bottom_pads,
+        bottom_mask,
+        bottom_silk,
+        bottom_paste,
+        inner_copper,
+    }
+}
+
+/// Builds the complete Altium-style physical 3D PCB stackup in parallel across CPU cores.
+pub fn build_pcb_model(input: &PcbModelInput) -> PcbModelData {
+    let thickness = input.thickness_mm.clamp(0.1, 10.0);
+    let half_z = thickness * 0.5;
+    let (dev_mm, max_angle_deg) = input
+        .custom_limits
+        .unwrap_or((input.quality.max_deviation_mm(), input.quality.max_angle_deg()));
+
+    // Pad geometry clip_poly slightly beyond the exact shader ROI so patch triangles cleanly span
+    // across the ROI boundary with zero floating-point seam, and expand past board edges so real
+    // outer FR-4 walls are never suppressed as cut edges.
+    let raw_roi = input.clip_rect.map(|r| r.normalize());
+    let poly_clip = raw_roi.map(|r| {
+        const OVERLAP: f64 = 0.25;
+        Rect::new(
+            r.min_pos.x - OVERLAP,
+            r.min_pos.y - OVERLAP,
+            r.max_pos.x + OVERLAP,
+            r.max_pos.y + OVERLAP,
+        )
+    });
+
+    // 1. Build substrate mesh (with plated/unplated drill barrel tagging) + resolve stackup shapes
+    let drill_refs: Vec<&LayerGeometry> = input.drill_geoms.iter().map(|g| g.as_ref()).collect();
+    let (substrate, shapes) = join_pair(
+        || {
+            build_pcb_mesh_with_options(
+                input.outline_geom.as_deref(),
+                &drill_refs,
+                input.fallback_extent,
+                thickness,
+                dev_mm,
+                max_angle_deg,
+                poly_clip,
+            )
+        },
+        || resolve_pcb_stackup_shapes(input),
+    );
+    let board_rect = substrate.board_rect;
+    let drill_count = substrate.drill_count;
+    let roi_centered = raw_roi.map(|r| {
+        let cx = board_rect.center().x;
+        let cy = board_rect.center().y;
+        [
+            (r.min_pos.x - cx) as f32,
+            (r.min_pos.y - cy) as f32,
+            (r.max_pos.x - cx) as f32,
+            (r.max_pos.y - cy) as f32,
+        ]
+    });
+    if substrate.vertices.is_empty() {
+        return PcbModelData {
+            board_rect,
+            thickness_mm: thickness,
+            drill_count,
+            roi_centered,
+            substrate,
+            ..Default::default()
+        };
+    }
+
+    let extrude_side = |is_top: bool,
+                        cu_shapes: &Shapes2d,
+                        pads_shapes: &Shapes2d,
+                        mask_shapes: &Shapes2d,
+                        silk_shapes: &Shapes2d,
+                        paste_shapes: &Shapes2d| {
+        let kind = if is_top { PCB_KIND_TOP } else { PCB_KIND_BOTTOM };
         let (cu_z0, cu_z1, mask_z0, mask_z1, silk_z0, silk_z1, paste_z0, paste_z1) = if is_top {
             (
                 half_z,
@@ -658,107 +806,62 @@ pub fn build_pcb_model(input: &PcbModelInput) -> PcbModelData {
                 -half_z - COPPER_THICKNESS_MM,
             )
         };
-
-        // Extrude only the visible outer cap + vertical side walls (eliminates coplanar face overlap
-        // and prevents translucent soldermask from double-blending against its own bottom cap!)
-        let cu_bucket = extrude_shapes_to_bucket(
-            &covered_cu_shapes,
-            cu_z0,
-            cu_z1,
-            board_rect,
-            kind,
-            is_top,
-            !is_top,
-            poly_clip,
-        );
-        let pad_bucket = extrude_shapes_to_bucket(
-            &pads_shapes,
-            cu_z0,
-            cu_z1,
-            board_rect,
-            kind,
-            is_top,
-            !is_top,
-            poly_clip,
-        );
-        let mask_bucket = extrude_shapes_to_bucket(
-            &mask_shapes,
-            mask_z0,
-            mask_z1,
-            board_rect,
-            kind,
-            is_top,
-            !is_top,
-            poly_clip,
-        );
-        let silk_bucket = extrude_shapes_to_bucket(
-            &silk_shapes,
-            silk_z0,
-            silk_z1,
-            board_rect,
-            kind,
-            is_top,
-            !is_top,
-            poly_clip,
-        );
-        let paste_bucket = extrude_shapes_to_bucket(
-            &paste_shapes,
-            paste_z0,
-            paste_z1,
-            board_rect,
-            kind,
-            is_top,
-            !is_top,
-            poly_clip,
-        );
-
-        (cu_bucket, pad_bucket, mask_bucket, silk_bucket, paste_bucket)
+        (
+            extrude_shapes_to_bucket(
+                cu_shapes, cu_z0, cu_z1, board_rect, kind, is_top, !is_top, poly_clip,
+            ),
+            extrude_shapes_to_bucket(
+                pads_shapes, cu_z0, cu_z1, board_rect, kind, is_top, !is_top, poly_clip,
+            ),
+            extrude_shapes_to_bucket(
+                mask_shapes, mask_z0, mask_z1, board_rect, kind, is_top, !is_top, poly_clip,
+            ),
+            extrude_shapes_to_bucket(
+                silk_shapes, silk_z0, silk_z1, board_rect, kind, is_top, !is_top, poly_clip,
+            ),
+            extrude_shapes_to_bucket(
+                paste_shapes, paste_z0, paste_z1, board_rect, kind, is_top, !is_top, poly_clip,
+            ),
+        )
     };
 
-    // 3. Build Top, Bottom, and Inner Copper layers in parallel on native (sequential on wasm32)
-    let (((top_copper, top_pads, top_mask, top_silk, top_paste), (bottom_copper, bottom_pads, bottom_mask, bottom_silk, bottom_paste)), inner_copper) =
-        join_pair(
-            || {
-                join_pair(
-                    || {
-                        build_side(
-                            true,
-                            top_cu_raw,
-                            top_mask_open,
-                            has_top_mask_layer,
-                            top_silk_raw,
-                            top_paste_raw,
-                        )
-                    },
-                    || {
-                        build_side(
-                            false,
-                            bot_cu_raw,
-                            bot_mask_open,
-                            has_bot_mask_layer,
-                            bot_silk_raw,
-                            bot_paste_raw,
-                        )
-                    },
-                )
-            },
-            || {
-                let build_inner = |f: &Arc<GerberFile>| {
-                    let mut drawer =
-                        Gerber3dDrawer::with_limits(dev_mm, max_angle_deg, poly_clip);
-                    drawer.set_gerber(f);
-                    let clipped = if drawer.resolved_shapes.is_empty() {
-                        Vec::new()
-                    } else {
-                        drawer.resolved_shapes.overlay_as::<i64>(
-                            &board_poly,
-                            OverlayRule::Intersect,
-                            FillRule::NonZero,
-                        )
-                    };
-                    let h = COPPER_THICKNESS_MM * 0.5;
+    let (
+        ((top_copper, top_pads, top_mask, top_silk, top_paste),
+         (bottom_copper, bottom_pads, bottom_mask, bottom_silk, bottom_paste)),
+        inner_copper,
+    ) = join_pair(
+        || {
+            join_pair(
+                || {
+                    extrude_side(
+                        true,
+                        &shapes.top_copper,
+                        &shapes.top_pads,
+                        &shapes.top_mask,
+                        &shapes.top_silk,
+                        &shapes.top_paste,
+                    )
+                },
+                || {
+                    extrude_side(
+                        false,
+                        &shapes.bottom_copper,
+                        &shapes.bottom_pads,
+                        &shapes.bottom_mask,
+                        &shapes.bottom_silk,
+                        &shapes.bottom_paste,
+                    )
+                },
+            )
+        },
+        || {
+            let h = COPPER_THICKNESS_MM * 0.5;
+            shapes
+                .inner_copper
+                .iter()
+                .map(|clipped| {
                     extrude_shapes_to_bucket(
-                        &clipped,
+                        clipped,
                         -h,
                         h,
                         board_rect,
@@ -767,27 +870,10 @@ pub fn build_pcb_model(input: &PcbModelInput) -> PcbModelData {
                         true,
                         poly_clip,
                     )
-                };
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    input
-                        .inner_copper
-                        .par_iter()
-                        .take(6)
-                        .map(build_inner)
-                        .collect::<Vec<_>>()
-                }
-                #[cfg(target_arch = "wasm32")]
-                {
-                    input
-                        .inner_copper
-                        .iter()
-                        .take(6)
-                        .map(build_inner)
-                        .collect::<Vec<_>>()
-                }
-            },
-        );
+                })
+                .collect::<Vec<_>>()
+        },
+    );
 
     PcbModelData {
         board_rect,
@@ -876,10 +962,12 @@ pub fn export_model_glb_bytes(
 
     let mut buffer_views = Vec::new();
     let mut accessors = Vec::new();
-    let mut primitives = Vec::new();
+    let mut meshes = Vec::new();
+    let mut child_nodes = Vec::new();
+    let mut nodes = vec![serde_json::json!({ "name": "PCB", "children": [] })];
     let mut total_tris = 0usize;
 
-    for (_name, mat_idx, verts, inds) in parts {
+    for (name, mat_idx, verts, inds) in parts {
         if verts.is_empty() || inds.is_empty() {
             continue;
         }
@@ -929,12 +1017,20 @@ pub fn export_model_glb_bytes(
         let acc_idx = accessors.len();
         accessors.push(serde_json::json!({ "bufferView": bv_idx, "componentType": 5125, "count": inds.len(), "type": "SCALAR" }));
 
-        primitives.push(serde_json::json!({
-            "attributes": { "POSITION": acc_pos, "NORMAL": acc_norm },
-            "indices": acc_idx,
-            "material": mat_idx
+        let mesh_idx = meshes.len();
+        meshes.push(serde_json::json!({
+            "name": name,
+            "primitives": [{
+                "attributes": { "POSITION": acc_pos, "NORMAL": acc_norm },
+                "indices": acc_idx,
+                "material": mat_idx
+            }]
         }));
+        let node_idx = nodes.len();
+        nodes.push(serde_json::json!({ "name": name, "mesh": mesh_idx }));
+        child_nodes.push(node_idx);
     }
+    nodes[0] = serde_json::json!({ "name": "PCB", "children": child_nodes });
 
     let make_mask_mat = |name: &str, rgba: [f32; 4]| {
         let a = rgba[3].clamp(0.0, 1.0);
@@ -964,8 +1060,8 @@ pub fn export_model_glb_bytes(
         "asset": { "version": "2.0", "generator": "Gerber Viewer 3D Model (Rust)" },
         "scene": 0,
         "scenes": [{ "nodes": [0] }],
-        "nodes": [{ "mesh": 0, "name": "PCB_Model" }],
-        "meshes": [{ "name": "PCB_Physical_Stackup", "primitives": primitives }],
+        "nodes": nodes,
+        "meshes": meshes,
         "materials": [
             {
                 "name": "FR4_Substrate",
@@ -1030,6 +1126,187 @@ pub fn export_model_glb(
 ) -> std::io::Result<usize> {
     let (bytes, total_tris) = export_model_glb_bytes(
         model,
+        top_mask_rgba,
+        bot_mask_rgba,
+        finish_rgb,
+        silk_rgb,
+        substrate_rgb,
+        show_paste,
+    )?;
+    let file = std::fs::File::create(path)?;
+    let mut w = std::io::BufWriter::new(file);
+    w.write_all(&bytes)?;
+    w.flush()?;
+    Ok(total_tris)
+}
+
+/// Builds a glTF-viewer-optimized physical 3D PCB stackup and exports it to an in-memory `.glb`
+/// buffer. Subtracts silkscreen footprints from translucent soldermask sheets (and extrudes
+/// silkscreen solidly from the board surface) so external glTF viewers with 24-bit/ortho depth
+/// buffers or `BLEND`-after-`OPAQUE` depth bias render silkscreen crisp pure white instead of
+/// tinting it through the soldermask.
+#[allow(clippy::too_many_arguments)]
+pub fn export_stackup_glb_bytes(
+    input: &PcbModelInput,
+    top_mask_rgba: [f32; 4],
+    bot_mask_rgba: [f32; 4],
+    finish_rgb: [f32; 3],
+    silk_rgb: [f32; 3],
+    substrate_rgb: [f32; 3],
+    show_paste: bool,
+) -> std::io::Result<(Vec<u8>, usize)> {
+    let thickness = input.thickness_mm.clamp(0.1, 10.0);
+    let half_z = thickness * 0.5;
+    let (dev_mm, max_angle_deg) = input
+        .custom_limits
+        .unwrap_or((input.quality.max_deviation_mm(), input.quality.max_angle_deg()));
+
+    let drill_refs: Vec<&LayerGeometry> = input.drill_geoms.iter().map(|g| g.as_ref()).collect();
+    let (substrate, shapes) = join_pair(
+        || {
+            build_pcb_mesh_with_options(
+                input.outline_geom.as_deref(),
+                &drill_refs,
+                input.fallback_extent,
+                thickness,
+                dev_mm,
+                max_angle_deg,
+                None,
+            )
+        },
+        || resolve_pcb_stackup_shapes(input),
+    );
+    if substrate.vertices.is_empty() {
+        return Err(std::io::Error::other("no 3D board mesh to export"));
+    }
+    let board_rect = substrate.board_rect;
+
+    let extrude_side = |is_top: bool,
+                        cu_shapes: &Shapes2d,
+                        pads_shapes: &Shapes2d,
+                        mask_shapes: &Shapes2d,
+                        silk_shapes: &Shapes2d,
+                        paste_shapes: &Shapes2d| {
+        let kind = if is_top { PCB_KIND_TOP } else { PCB_KIND_BOTTOM };
+        // Cut silkscreen footprint out of translucent soldermask so external glTF viewers
+        // never alpha-blend soldermask on top of silkscreen!
+        let mask_no_silk: Shapes2d = if !mask_shapes.is_empty() && !silk_shapes.is_empty() {
+            mask_shapes.overlay_as::<i64>(silk_shapes, OverlayRule::Difference, FillRule::NonZero)
+        } else {
+            mask_shapes.clone()
+        };
+        let (cu_z0, cu_z1, mask_z0, mask_z1, silk_z0, silk_z1, paste_z0, paste_z1) = if is_top {
+            (
+                half_z,
+                half_z + COPPER_THICKNESS_MM,
+                half_z,
+                half_z + MASK_HEIGHT_MM,
+                half_z,
+                half_z + MASK_HEIGHT_MM + SILK_THICKNESS_MM,
+                half_z + COPPER_THICKNESS_MM,
+                half_z + COPPER_THICKNESS_MM + PASTE_THICKNESS_MM,
+            )
+        } else {
+            (
+                -half_z - COPPER_THICKNESS_MM,
+                -half_z,
+                -half_z - MASK_HEIGHT_MM,
+                -half_z,
+                -half_z - MASK_HEIGHT_MM - SILK_THICKNESS_MM,
+                -half_z,
+                -half_z - COPPER_THICKNESS_MM - PASTE_THICKNESS_MM,
+                -half_z - COPPER_THICKNESS_MM,
+            )
+        };
+        (
+            extrude_shapes_to_bucket(
+                cu_shapes, cu_z0, cu_z1, board_rect, kind, is_top, !is_top, None,
+            ),
+            extrude_shapes_to_bucket(
+                pads_shapes, cu_z0, cu_z1, board_rect, kind, is_top, !is_top, None,
+            ),
+            extrude_shapes_to_bucket(
+                &mask_no_silk, mask_z0, mask_z1, board_rect, kind, is_top, !is_top, None,
+            ),
+            extrude_shapes_to_bucket(
+                silk_shapes, silk_z0, silk_z1, board_rect, kind, is_top, !is_top, None,
+            ),
+            extrude_shapes_to_bucket(
+                paste_shapes, paste_z0, paste_z1, board_rect, kind, is_top, !is_top, None,
+            ),
+        )
+    };
+
+    let (
+        (top_copper, top_pads, top_mask, top_silk, top_paste),
+        (bottom_copper, bottom_pads, bottom_mask, bottom_silk, bottom_paste),
+    ) = join_pair(
+        || {
+            extrude_side(
+                true,
+                &shapes.top_copper,
+                &shapes.top_pads,
+                &shapes.top_mask,
+                &shapes.top_silk,
+                &shapes.top_paste,
+            )
+        },
+        || {
+            extrude_side(
+                false,
+                &shapes.bottom_copper,
+                &shapes.bottom_pads,
+                &shapes.bottom_mask,
+                &shapes.bottom_silk,
+                &shapes.bottom_paste,
+            )
+        },
+    );
+
+    let model = PcbModelData {
+        board_rect,
+        thickness_mm: thickness,
+        drill_count: substrate.drill_count,
+        roi_centered: None,
+        substrate,
+        top_copper,
+        bottom_copper,
+        top_pads,
+        bottom_pads,
+        top_mask,
+        bottom_mask,
+        top_silk,
+        bottom_silk,
+        top_paste,
+        bottom_paste,
+        inner_copper: Vec::new(),
+    };
+
+    export_model_glb_bytes(
+        &model,
+        top_mask_rgba,
+        bot_mask_rgba,
+        finish_rgb,
+        silk_rgb,
+        substrate_rgb,
+        show_paste,
+    )
+}
+
+/// Writes the glTF-viewer-optimized physical 3D PCB stackup `.glb` file to disk.
+#[allow(clippy::too_many_arguments)]
+pub fn export_stackup_glb(
+    path: &Path,
+    input: &PcbModelInput,
+    top_mask_rgba: [f32; 4],
+    bot_mask_rgba: [f32; 4],
+    finish_rgb: [f32; 3],
+    silk_rgb: [f32; 3],
+    substrate_rgb: [f32; 3],
+    show_paste: bool,
+) -> std::io::Result<usize> {
+    let (bytes, total_tris) = export_stackup_glb_bytes(
+        input,
         top_mask_rgba,
         bot_mask_rgba,
         finish_rgb,
