@@ -521,7 +521,9 @@ pub fn info_panel_ui(ui: &mut Ui, state: &mut AppState, i18n: &I18n) {
         .id_salt("info_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            if let Some(ent) = state.active_entity() {
+            if !state.view3d.enabled
+                && let Some(ent) = state.active_entity()
+            {
                 Text::new(i18n.tr_owned("info.selected_entity"))
                     .role(TypeRole::BodyStrong)
                     .show(ui);
@@ -557,7 +559,7 @@ pub fn info_panel_ui(ui: &mut Ui, state: &mut AppState, i18n: &I18n) {
                             ),
                         );
                     });
-            } else {
+            } else if !state.view3d.enabled {
                 Text::new(i18n.tr_owned("info.empty_hint_select"))
                     .role(TypeRole::Label)
                     .shade(Shade::Muted)

@@ -207,16 +207,6 @@ fn handle_3d_pointer(ui: &mut Ui, state: &mut AppState, rect: egui::Rect, respon
         ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
     } else {
         state.view3d.orbit_pivot = None;
-        if response.clicked_by(PointerButton::Primary)
-            && let Some(pos) = response.interact_pointer_pos()
-        {
-            state.pick_3d_at(
-                pos.x - rect.min.x,
-                pos.y - rect.min.y,
-                rect.width(),
-                rect.height(),
-            );
-        }
     }
 
     let hover_pos = ui.input(|i| i.pointer.hover_pos());
@@ -431,13 +421,8 @@ fn build_frame_3d_render_plan(
     // Subtle dark studio backdrop for 3D PCB rendering
     let studio_bg = [0.11, 0.12, 0.14, 1.0];
 
-    let highlight_uv = if state.active_entity().is_some()
-        && state.selected_layer().is_some_and(|l| l.visible)
-    {
-        state.view3d.picked_uv
-    } else {
-        [0.0; 4]
-    };
+    // Entity picking/selection is disabled in 3D mode.
+    let highlight_uv = [0.0; 4];
 
     let plan_3d = Arc::new(Frame3dRenderPlan {
         viewport_px,
@@ -517,13 +502,8 @@ fn build_frame_3d_model_plan(
 
     let studio_bg = [0.11, 0.12, 0.14, 1.0];
 
-    let highlight_uv = if state.active_entity().is_some()
-        && state.selected_layer().is_some_and(|l| l.visible)
-    {
-        state.view3d.picked_uv
-    } else {
-        [0.0; 4]
-    };
+    // Entity picking/selection is disabled in 3D mode.
+    let highlight_uv = [0.0; 4];
 
     let plan_model = Arc::new(Frame3dModelPlan {
         viewport_px,

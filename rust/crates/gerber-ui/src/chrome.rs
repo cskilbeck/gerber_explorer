@@ -23,8 +23,8 @@ use gerber_app::{
 
 use crate::i18n::{FmtArg, I18n, SUPPORTED_LOCALES};
 use crate::icons::{
-    ICON_CLEAR, ICON_CUBE, ICON_EXPORT, ICON_FIT, ICON_FLIP_X, ICON_FLIP_Y, ICON_OPEN,
-    ICON_SETTINGS, ICON_WIREFRAME, svg_icon,
+    ICON_CLEAR, ICON_EXPORT, ICON_FIT, ICON_FLIP_X, ICON_FLIP_Y, ICON_OPEN, ICON_SETTINGS,
+    ICON_WIREFRAME, svg_icon,
 };
 use crate::web_io::{
     request_export_glb, request_export_step, request_load_settings, request_open_gerber_files,
@@ -428,8 +428,22 @@ pub fn toolbar_ui(ui: &mut Ui, state: &mut AppState, i18n: &I18n) {
     let mut flip_x = state.camera.flip_xy.x < 0.0;
     let mut flip_y = state.camera.flip_xy.y < 0.0;
     let mut wireframe = state.settings.wireframe;
-    let mut view_3d = state.view3d.enabled;
-    let mut view_3d_mode = state.view3d.settings.mode;
+    let view_3d = state.view3d.enabled;
+    let view_3d_mode = state.view3d.settings.mode;
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ToolbarViewMode {
+        View2d,
+        Render3d,
+        Model3d,
+    }
+    let mut view_mode = if !view_3d {
+        ToolbarViewMode::View2d
+    } else {
+        match view_3d_mode {
+            View3dMode::Render => ToolbarViewMode::Render3d,
+            View3dMode::Model => ToolbarViewMode::Model3d,
+        }
+    };
     let mut board_view = state.settings.board_view_enum();
     let mut units = state.settings.units_enum();
     let mut mask_preset = state.view3d.settings.soldermask;
@@ -438,6 +452,11 @@ pub fn toolbar_ui(ui: &mut Ui, state: &mut AppState, i18n: &I18n) {
     let mut is_ortho = state.view3d.settings.projection == ProjectionMode::Orthographic;
     let mut prefs_open = state.show_preferences;
 
+    let view_mode_entries = [
+        Entry::new(ToolbarViewMode::View2d, "2D"),
+        Entry::new(ToolbarViewMode::Render3d, View3dMode::Render.label()),
+        Entry::new(ToolbarViewMode::Model3d, View3dMode::Model.label()),
+    ];
     let side_entries = [
         Entry::new(BoardView::All, i18n.tr_owned("toolbar.side.all")),
         Entry::new(BoardView::Top, i18n.tr_owned("toolbar.side.front")),
@@ -447,10 +466,6 @@ pub fn toolbar_ui(ui: &mut Ui, state: &mut AppState, i18n: &I18n) {
         Entry::new(Units::Mm, i18n.tr_owned("toolbar.units.mm")),
         Entry::new(Units::Inch, i18n.tr_owned("toolbar.units.inches")),
     ];
-    let mode_3d_entries: Vec<Entry<View3dMode>> = View3dMode::ALL
-        .iter()
-        .map(|&m| Entry::new(m, m.label()))
-        .collect();
     let mask_entries: Vec<Entry<SoldermaskPreset>> = SoldermaskPreset::ALL
         .iter()
         .map(|&p| Entry::new(p, p.label()))
@@ -500,25 +515,25 @@ pub fn toolbar_ui(ui: &mut Ui, state: &mut AppState, i18n: &I18n) {
             {
                 pending_cmds.push(AppCommand::FitToViewport);
             }
-            let prev_3d = view_3d;
-            ToggleButton::new("3D", Bind::bound(&mut view_3d))
-                .variant(Variant::GHOST)
-                .icon(svg_icon(ICON_CUBE))
-                .tooltip("Toggle 3D PCB View (3)")
+            let prev_view_mode = view_mode;
+            Select::new("View Mode", Bind::bound(&mut view_mode), &view_mode_entries)
+                .sizing(Sizing::Content)
                 .show(ui);
-            if view_3d != prev_3d {
-                pending_cmds.push(AppCommand::Set3dView(view_3d));
+            if view_mode != prev_view_mode {
+                match view_mode {
+                    ToolbarViewMode::View2d => pending_cmds.push(AppCommand::Set3dView(false)),
+                    ToolbarViewMode::Render3d => {
+                        pending_cmds.push(AppCommand::Set3dView(true));
+                        pending_cmds.push(AppCommand::Set3dMode(View3dMode::Render));
+                    }
+                    ToolbarViewMode::Model3d => {
+                        pending_cmds.push(AppCommand::Set3dView(true));
+                        pending_cmds.push(AppCommand::Set3dMode(View3dMode::Model));
+                    }
+                }
             }
 
             if view_3d {
-                let prev_mode = view_3d_mode;
-                Select::new("3D Mode", Bind::bound(&mut view_3d_mode), &mode_3d_entries)
-                    .sizing(Sizing::Content)
-                    .show(ui);
-                if view_3d_mode != prev_mode {
-                    pending_cmds.push(AppCommand::Set3dMode(view_3d_mode));
-                }
-
                 Divider::vertical().show(ui);
                 if Button::new("Iso")
                     .variant(Variant::GHOST)
@@ -768,7 +783,7 @@ pub fn status_bar_ui(ui: &mut Ui, state: &AppState, i18n: &I18n, frame_ms: f32) 
                                 ""
                             };
                             format!(
-                                "3D Model  ·  {t:.1} mm  ·  {drills} holes  ·  {tris} tris{lod_tag}  ·  L-drag: Orbit  ·  R-drag: Pan  ·  Click: Inspect"
+                                "3D Model  ·  {t:.1} mm  ·  {drills} holes  ·  {tris} tris{lod_tag}  ·  L-drag: Orbit  ·  R-drag: Pan"
                             )
                         }
                     }
@@ -776,7 +791,7 @@ pub fn status_bar_ui(ui: &mut Ui, state: &AppState, i18n: &I18n, frame_ms: f32) 
                         let drills = state.view3d.mesh.drill_count;
                         let tris = state.view3d.mesh.indices.len() / 3;
                         format!(
-                            "3D Render  ·  {t:.1} mm  ·  {drills} holes  ·  {tris} tris  ·  L-drag: Orbit  ·  R-drag: Pan  ·  Click: Inspect"
+                            "3D Render  ·  {t:.1} mm  ·  {drills} holes  ·  {tris} tris  ·  L-drag: Orbit  ·  R-drag: Pan"
                         )
                     }
                 };
